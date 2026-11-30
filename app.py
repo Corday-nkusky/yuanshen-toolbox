@@ -33,10 +33,11 @@ import mslaunch
 import openms
 import paths
 import summary
+import tray
 
 APP_TITLE = "YuanshenToolbox"
 APP_SUB = "MINESWEEPER REPLAY TOOLBOX"
-APP_VER = "0.40.0"
+APP_VER = "0.41.0"
 APP_DISPLAY = f"{APP_TITLE} v{APP_VER}"
 
 # 随程序打包的字体：MiSans（小米，免费商用）。私有注册，不装进系统字体目录。
@@ -854,6 +855,28 @@ class SettingsDialog(Dialog):
         self._refresh_ms()
 
         tk.Frame(inner, bg=C_LINE, height=sc(1)).pack(fill="x", pady=sc(6))
+        tk.Label(inner, text="窗口与托盘", bg=C_PANEL, fg=C_DIM,
+                 font=FONT_SMALL).pack(anchor="w")
+        row = tk.Frame(inner, bg=C_PANEL)
+        row.pack(fill="x", pady=(sc(4), sc(6)))
+        tk.Label(row, text="关闭窗口时", bg=C_PANEL, fg=C_TEXT,
+                 font=FONT_UI).pack(side="left")
+        self._close_pills = {}
+        for val, lab in ((False, "直接退出程序"), (True, "最小化到托盘")):
+            p = Pill(row, lab, command=self._set_close(val), bg=C_PANEL,
+                     height=28, padx=14)
+            p.pack(side="left", padx=(sc(8), 0))
+            self._close_pills[val] = p
+        self.var_ms_tray = tk.BooleanVar(value=bool(app._ms_tray_after_launch))
+        self.chk_ms_tray = tk.Checkbutton(
+            inner, text="元扫雷启动后，工具箱自动最小化到托盘",
+            variable=self.var_ms_tray, command=self._toggle_ms_tray, **chk_kw)
+        self.chk_ms_tray.pack(anchor="w")
+        tk.Label(inner, text="只响应自动启动和横幅按钮；播放录像打开元扫雷的不算。",
+                 bg=C_PANEL, fg=C_DIM, font=FONT_SMALL,
+                 justify="left").pack(anchor="w", pady=(sc(1), 0))
+
+        tk.Frame(inner, bg=C_LINE, height=sc(1)).pack(fill="x", pady=sc(6))
         tk.Label(inner, text="强无猜上传（不计入统计）", bg=C_PANEL, fg=C_DIM,
                  font=FONT_SMALL).pack(anchor="w")
         row = tk.Frame(inner, bg=C_PANEL)
@@ -951,6 +974,15 @@ class SettingsDialog(Dialog):
             self.var_ms_auto.set(False)
             messagebox.showwarning("设置", reason, parent=self)
 
+    def _set_close(self, on):
+        def run():
+            self.app.set_close_to_tray(on)
+            self._refresh()
+        return run
+
+    def _toggle_ms_tray(self):
+        self.app.set_ms_tray_after_launch(bool(self.var_ms_tray.get()))
+
     def _act(self, cmd):
         def run():
             self.close()
@@ -972,6 +1004,9 @@ class SettingsDialog(Dialog):
     def _refresh(self):
         for val, p in self._ng_pills.items():
             p.set_selected(self.app.ng_scope_var.get() == val)
+        for val, p in self._close_pills.items():
+            p.set_selected(bool(self.app._close_to_tray) == val)
+        self.var_ms_tray.set(bool(self.app._ms_tray_after_launch))
         fixed = self.app.var_lsf_fixed.get()
         self._lsf_pill.set_text("固定基准" if fixed else "实时基准")
         self._lsf_pill.set_selected(fixed)
@@ -3696,6 +3731,14 @@ class App(tk.Tk):
         self._play_pending = ""    # 等它起来之后要补交的录像
         self._play_job = None      # 补交的定时器
 
+        # 关闭窗口时是直接退出还是收进托盘；以及元扫雷由「自动启动 / 横幅按钮」
+        # 拉起之后，工具箱自己要不要跟着收进托盘。两个都默认关（维持老行为）。
+        self._close_to_tray = bool(_cfg.get("close_to_tray", False))
+        self._ms_tray_after_launch = bool(_cfg.get("ms_tray_after_launch", False))
+        self._tray = None            # 托盘图标：收进托盘时才创建
+        self._hidden_to_tray = False
+        self._quitting = False
+
         # 自动刷新：盯「启用目录 + 它们的所有子目录」的 mtime，变了就重扫
         self._watch_dirs = {}      # 目录 -> 上次看到的 mtime_ns
         self._watch_sig = (0, 0)   # (录像数, 最新 mtime)：目录时间戳看不出来的改动靠它兜底
@@ -3714,6 +3757,8 @@ class App(tk.Tk):
         self.after(700, self._restore_session)
         self.after(900, self._lsf_start)
         self.after(1200, self._poll_ms)     # 横幅那个按钮的「在不在跑」状态
+        # 点 X：按设置收进托盘或直接退出（默认退出，和以前一样）
+        self.protocol("WM_DELETE_WINDOW", self._on_close_window)
         # 手动刷新：快捷键；自动刷新从第一轮扫描结束后开始（见 _on_scanned → _watch_rebuild）
         self.bind("<F5>", lambda _e: self.start_scan())
         self.bind("<FocusIn>", self._on_focus)
@@ -4055,6 +4100,19 @@ class App(tk.Tk):
         diag.log.info("打开工具箱时自动启动元扫雷：%s", on)
         return ""
 
+    def set_close_to_tray(self, on):
+        """点 X 的行为：True = 收进托盘，False = 直接退出。"""
+        self._close_to_tray = bool(on)
+        save_config(close_to_tray=self._close_to_tray)
+        diag.log.info("关闭窗口时最小化到托盘：%s", self._close_to_tray)
+
+    def set_ms_tray_after_launch(self, on):
+        """「自动启动 / 横幅按钮」拉起元扫雷后，工具箱自动收进托盘。"""
+        self._ms_tray_after_launch = bool(on)
+        save_config(ms_tray_after_launch=self._ms_tray_after_launch)
+        diag.log.info("元扫雷启动后最小化工具箱到托盘：%s",
+                      self._ms_tray_after_launch)
+
     def _ms_forget_state(self):
         """换了程序：旧的运行状态/路径不再适用，横幅下一拍按新程序重查。"""
         self._ms_running = False
@@ -4352,6 +4410,11 @@ class App(tk.Tk):
                     self.set_status(text, "ok" if self._auto_on else "warn",
                                     hold=self.MS_STATUS_HOLD_MS)
                     self._ms_status = text
+                    # 只认「按钮 / 打开工具箱时自动启动」拉起的那一次：这两条路
+                    # 走 launch_game 才会记 _ms_launch_at。播放录像打开元扫雷的
+                    # 不经过这里，所以不会把工具箱从用户手里收走。
+                    if self._ms_tray_after_launch:
+                        self._hide_to_tray()
         else:
             if self._ms_running:
                 # 用户自己关掉的：静默回弹即可。以前这里会误报「没能启动起来」
@@ -4376,6 +4439,92 @@ class App(tk.Tk):
         self._ms_status = ""
         if text and self.lbl_status.cget("text") == text:
             self._status_back()
+
+    # ---------- 托盘 / 关闭 ----------
+    def _on_close_window(self):
+        """点 X：按设置「收进托盘」或「直接退出」。托盘挂不上时按退出处理。"""
+        if self._close_to_tray and self._hide_to_tray():
+            return
+        self._real_quit()
+
+    def _hide_to_tray(self):
+        """把主窗口收进托盘，返回是否真的藏起来了。
+
+        托盘图标先挂上再藏窗口：图标挂不上（explorer 异常之类）就保持窗口
+        不动 —— 藏起来又没有入口，用户只能去杀进程。
+        """
+        if self._hidden_to_tray or self._quitting:
+            return False
+        ti = self._ensure_tray()
+        if ti is None or not ti.show():
+            diag.log.warning("托盘图标没能挂上，主窗口保持显示")
+            return False
+        self._close_child_dialogs()
+        self._hidden_to_tray = True
+        self.withdraw()
+        return True
+
+    def _ensure_tray(self):
+        """托盘图标只在第一次要藏窗口时创建；创建失败就一直保持窗口可见。"""
+        if self._tray is not None:
+            return self._tray if self._tray.alive else None
+        try:
+            self._tray = tray.TrayIcon(APP_TITLE, icon_path() or "",
+                                       self._tray_show, self._tray_quit)
+        except Exception as exc:      # noqa: BLE001
+            diag.log.warning("托盘图标创建失败：%r", exc)
+            self._tray = None
+        return self._tray
+
+    def _tray_show(self):
+        self._q.put(("tray_show", None))      # 托盘线程 → 主线程只走队列
+
+    def _tray_quit(self):
+        self._q.put(("tray_quit", None))
+
+    def _show_from_tray(self):
+        """托盘图标左键 / 菜单「显示工具箱」：把主窗口叫回来。"""
+        if self._tray is not None:
+            self._tray.hide()
+        if not self._hidden_to_tray:
+            return
+        self._hidden_to_tray = False
+        try:
+            mslaunch.allow_foreground()       # 否则只会闪一下任务栏，窗口不上前
+            self.deiconify()
+            self.lift()
+            self.focus_force()
+            # 窗口重新映射时 Tk 会按自己的取法再设一次图标，隔一拍盖回来
+            self.after(60, lambda: set_window_icon(self))
+        except tk.TclError:
+            pass
+
+    def _close_child_dialogs(self):
+        """收进托盘前先关掉挂在主窗口上的弹窗，别把它们孤零零留在桌面上。"""
+        for w in list(self.winfo_children()):
+            if not isinstance(w, tk.Toplevel) or not w.winfo_exists():
+                continue
+            try:
+                close = getattr(w, "close", None)
+                close() if callable(close) else w.destroy()
+            except tk.TclError:
+                pass
+
+    def _real_quit(self):
+        """真的退出：先摘托盘图标，再销毁窗口。重复调用是安全的。"""
+        if self._quitting:
+            return
+        self._quitting = True
+        if self._tray is not None:
+            try:
+                self._tray.destroy()
+            except Exception:         # noqa: BLE001
+                pass
+            self._tray = None
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
 
     # ---------- 小工具 ----------
     def _section(self, parent, title, accent=C_ACCENT, sub=""):
@@ -7330,10 +7479,16 @@ class App(tk.Tk):
                                         transient=True)
                 elif kind == "up_end":
                     self._on_upload_end(payload)
+                elif kind == "tray_show":
+                    self._show_from_tray()
+                elif kind == "tray_quit":
+                    self._real_quit()
         except queue.Empty:
             pass
         except Exception as exc:  # noqa: BLE001
             self.set_status("处理结果出错：" + str(exc), "err")
+        if self._quitting:
+            return
         if self.winfo_exists():
             self.after(60, self._poll)
 
