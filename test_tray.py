@@ -142,6 +142,9 @@ def main():
     win.update()
     check("托盘不可用时保持窗口显示", hidden is False
           and not win._hidden_to_tray and win.state() == "normal")
+    win._on_close_window()
+    check("托盘不可用时点 X 也保留主窗口",
+          not win._quitting and win.state() == "normal")
     win._ensure_tray = real_ensure
 
     # close_to_tray 关着时点 X = 退出（不真销毁，看它有没有走退出分支）

@@ -4176,15 +4176,7 @@ class App(tk.Tk):
 
     # ---- 播放前先确认「现在只能起一个元扫雷」 -------------------------------
     #
-    # 元扫雷同一时刻只允许一个实例：它启动时会把插件服务绑在 5555/5556/5557。
-    # 冷启动的头一两秒里它还没开始接「把文件路径转交给已有窗口」的本地 socket，
-    # 这段时间里再起一个进程，新进程找不到已有窗口，就自己去绑同一组端口，
-    # 撞上正在启动的那个 —— 元扫雷会直接弹「Address in use」的未处理异常框。
-    #
-    # 实测踩过：同一路录像连点两下，两个进程落在同一秒里（见 app.log），
-    # 第二个就是这么崩的。所以同一局短时间内只认一次；如果它还在启动，
-    # 等它把插件端口开出来再交，而不是再起一个。
-    MS_PLUGIN_PORT = 5556          # 基础 5555 派生出的 PUB 端口
+    # 冷启动期间等待元扫雷接收录像的 QLocalServer，避免同时拉起两个实例。
     PLAY_REPEAT_GUARD = 3.0        # 同一路录像这几秒内的重复点击算一次
     PLAY_STARTUP_WAIT = 8.0        # 等它启动完最多等这么久
 
@@ -4195,8 +4187,8 @@ class App(tk.Tk):
             return False                    # 连点了同一局，上一次已经在打开
         if (mslaunch.find_running(self._ms_name()) is not None
                 and self._ms_is_metasweeper()
-                and not mslaunch.port_open(self.MS_PLUGIN_PORT)):
-            # 进程在、插件端口还没开 = 还在启动。等它起来再交，别起第二个。
+                and not mslaunch.replay_server_ready()):
+            # 已找到进程，等它开始监听录像转交请求。
             if not self._play_wait:
                 self._play_wait = now
                 self.set_status("元扫雷正在启动，稍等一下…", "dim", hold=2500)
@@ -4205,7 +4197,7 @@ class App(tk.Tk):
                 if self._play_job is None:
                     self._play_job = self.after(500, self._play_resume)
                 return False
-            # 等够久了它还没开插件服务，那就不等了 —— 别把用户的点击吞掉
+            # 旧版本若没有这条命名管道，那就不等了 —— 别把用户的点击吞掉
         return True
 
     def _play_resume(self):
@@ -4442,8 +4434,10 @@ class App(tk.Tk):
 
     # ---------- 托盘 / 关闭 ----------
     def _on_close_window(self):
-        """点 X：按设置「收进托盘」或「直接退出」。托盘挂不上时按退出处理。"""
-        if self._close_to_tray and self._hide_to_tray():
+        """点 X：按设置「收进托盘」或「直接退出」。托盘挂不上时保留窗口。"""
+        if self._close_to_tray:
+            if not self._hide_to_tray():
+                self.set_status("托盘图标暂时不可用，窗口已保留", "warn")
             return
         self._real_quit()
 
@@ -4466,8 +4460,8 @@ class App(tk.Tk):
 
     def _ensure_tray(self):
         """托盘图标只在第一次要藏窗口时创建；创建失败就一直保持窗口可见。"""
-        if self._tray is not None:
-            return self._tray if self._tray.alive else None
+        if self._tray is not None and self._tray.alive:
+            return self._tray
         try:
             self._tray = tray.TrayIcon(APP_TITLE, icon_path() or "",
                                        self._tray_show, self._tray_quit)

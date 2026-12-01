@@ -117,6 +117,19 @@ def find_running(name_prefix=None):
 
 
 # ------------------------------------------------------------------ 找安装位置
+_REPLAY_PIPE = r"\\.\pipe\MineSweeperServer"
+
+
+def replay_server_ready():
+    """Qt 在 Windows 上用命名管道接收录像路径；探测不会建立连接。"""
+    if os.name != "nt":
+        return False
+    wait = _kernel32().WaitNamedPipeW
+    wait.argtypes = [_w.LPCWSTR, _w.DWORD]
+    wait.restype = _w.BOOL
+    return bool(wait(_REPLAY_PIPE, 1))
+
+
 def port_open(port, host="127.0.0.1", timeout=0.08):
     """本机这个端口有没有人在监听。
 
