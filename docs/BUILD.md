@@ -20,10 +20,13 @@ ms-toollib 1.5.20（系统里的 anaconda / Python313 / uv 那几套都**没有*
 `build.cmd` 先调 `make_version_info.py` 从 `app.py` 的 `APP_VER` 生成
 `version_info.txt`，再调 PyInstaller 出单文件 exe，**启动自检通过后**才自动归档 + 部署。
 
+总结图用 Pillow 读取 PNG 素材，并用 BMP 写入 Windows 剪贴板。`build_hooks/hook-PIL.Image.py`
+显式收集这两种格式所需的插件。新增图片格式时，在这里补上插件，并用 `--selftest` 验证。
+
 ## 打完包会自动启动一次，起不来就重打
 
 `build.cmd` 不把「PyInstaller 成功」当成打包成功，而是用 `--selftest` 真启动一次产物：
-不建窗口、不扫录像，只往 `%TEMP%\ytb-selftest.txt` 写一行回执就退出。回执没出现
+它会把版本、三种总结图、图片资源、剪贴板位图往返校验和录像解析结果写进 `%TEMP%\ytb-selftest.txt`。回执没出现
 （进程根本没起来）就删掉重打，最多三次；部署到录像目录后还会再验一次。
 
 **为什么需要这一步**：单文件 exe 是「自解压 + 自带 Python 运行时」，

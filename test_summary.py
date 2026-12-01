@@ -222,8 +222,12 @@ def test_detail():
     check("详细版与总结卡同宽（手机上缩放比一致）",
           img.size[0] == plain.size[0] ==
           int((summary.D_W + 2 * summary._Sheet.MARGIN) * summary.SCALE))
-    check("详细版比总结卡高（多了状态与散点等块）",
-          img.size[1] > plain.size[1] + 300)
+    check("详细成绩单是竖图", img.height > img.width)
+    from PIL import ImageChops
+    bare = summary.levels_detail_png([(k, cn, r)], games, "0.28.0", "2026-11-15", with_mascot=False)
+    diff = ImageChops.difference(img, bare).getbbox() if img.size == bare.size else None
+    check("详细版只在右上角加表情，页底和整张图尺寸相同",
+          diff is not None and diff[0] > img.width // 2 and diff[3] <= summary._px(summary._Sheet.MARGIN + 102))
     m = summary._Sheet.MARGIN * summary.SCALE
     check("详细版四角仍是页底色", img.getpixel((0, 0)) == _rgb(summary.PAGE_BG)
           and img.getpixel((img.size[0] - 1, img.size[1] - 1))
@@ -238,7 +242,7 @@ def test_detail():
     one = summary.levels_detail_png([(k, cn, row(games=1))],
                                     {k: _games(1)}, "0.28.0", "2026-11-15")
     check("只有一局时照样出图（不画分布、不列两栏极值）",
-          one is not None and one.size[1] >= 900
+          one is not None and one.size[1] > 0
           and one.size[1] < img.size[1])
     check("没有级别时返回 None", summary.levels_detail_png([], {}) is None)
 
@@ -268,27 +272,6 @@ def test_helpers():
     check("空列表的中位数是 None（调用方写「—」）", summary._median([]) is None)
     check("中位数不过滤 0（相对平时的 0 是合法值）",
           summary._median([-0.1, 0.0, 0.5]) == 0.0)
-    # 逐局列表与节奏必须按时间正序，而 daily_games 给的是倒序
-    g = [{"t0": 300.0}, {"t0": 100.0}, {"t0": 200.0}]
-    check("走势按开始时刻升序", [x["t0"] for x in summary._by_time(g)]
-          == [100.0, 200.0, 300.0])
-
-
-def _wrap_calls(names, fn):
-    """数绘图件被调了几次：版式改了也不会误红（不数像素）。"""
-    calls = dict((n, 0) for n in names)
-    orig = dict((n, getattr(summary, n)) for n in names)
-    for n in names:
-        def wrap(*a, _n=n, **kw):
-            calls[_n] += 1
-            return orig[_n](*a, **kw)
-        setattr(summary, n, wrap)
-    try:
-        fn()
-    finally:
-        for n in names:
-            setattr(summary, n, orig[n])
-    return calls
 
 
 def _seen_texts(fn):
@@ -325,263 +308,189 @@ def _hist_games(gs, day="2026-11-01", copies=(1.15, 1.25, 1.3)):
     return out
 
 
-def test_detail_blocks():
-    """v4 的块：散点 / 最快榜 / 指标最佳 / 逐局 / 节奏，按局数退化。"""
-    names = ("_scatter", "_rows_fast", "_highlights", "_rows_all", "_segments")
-    games = _day_games(12)
-    calls = _wrap_calls(names, lambda: summary.levels_detail_png(
-        [("e", "高级", row(games=12))], {"e": games}, "0.36.0", "2026-11-15"))
-    check("12 局无历史：散点 + 逐局列表，没有榜与节奏",
-          calls["_scatter"] == 1 and calls["_rows_all"] == 1
-          and calls["_rows_fast"] == 0 and calls["_highlights"] == 0
-          and calls["_segments"] == 0)
-
-    games = _day_games(16)
-    hist = games + _hist_games(games)
-    calls = _wrap_calls(names, lambda: summary.levels_detail_png(
-        [("e", "高级", row(games=16))], {"e": games}, "0.36.0", "2026-11-15",
-        all_games=hist))
-    check("16 局有历史：散点 + 最快榜 + 指标最佳 + 节奏，不逐局列",
-          calls["_scatter"] == 1 and calls["_rows_fast"] == 1
-          and calls["_highlights"] == 1 and calls["_segments"] == 1
-          and calls["_rows_all"] == 0)
-
-    games = _day_games(1)
-    calls = _wrap_calls(names, lambda: summary.levels_detail_png(
-        [("e", "高级", row(games=1))], {"e": games}, "0.36.0", "2026-11-15"))
-    check("只有一局：不画散点，只逐局列一次",
-          calls["_scatter"] == 0 and calls["_rows_all"] == 1
-          and calls["_rows_fast"] == 0 and calls["_highlights"] == 0)
 
 
-def test_detail_v4():
-    """v4 的口径：三指标、扫雷日窗口、门槛、往日不偷看未来、红线。"""
-    pool = [{"bv": 100, "time": 10.0, "stnb": 50.0},
-            {"bv": 120, "time": 15.0, "stnb": 40.0}]
-    check("_best：time 取最小，bvs / stnb 取最大",
-          summary._best(pool, "time") == 10.0
-          and summary._best(pool, "bvs") == 10.0
-          and summary._best(pool, "stnb") == 50.0)
-    check("_best 空池返回 None（调用方写「—」）", summary._best([], "time") is None)
-    check("_mean 跳过 None、空列表返回 None",
-          summary._mean([1.0, None, 3.0]) == 2.0 and summary._mean([]) is None)
-    check("_metric：bvs = BV ÷ 用时", summary._metric(pool[0], "bvs") == 10.0)
-    gs = [{"bv": 100, "time": 10.0 + d,
-           "t0": datetime(2026, 11, 1 + d, 21, 0, 0).timestamp()}
-          for d in range(9)]
-    w = summary._play_window(gs)
-    check("窗口只取最近 7 个扫雷日（第 8、9 天不进）",
-          len(w) == 7 and min(core.day_text(g["t0"]) for g in w) == "2026-11-03")
-    check("中位线按 BV 取中位", summary._med_curve(
-        [{"bv": 100, "time": t} for t in (10.0, 12.0, 14.0)])[100] == 12.0)
-    # 纪录门槛：该 BV 累计不足 3 局不算纪录（第一次打这个 BV 不算破纪录）
-    today = [{"bv": 100, "time": 9.0}]
-    past2 = [{"bv": 100, "time": 10.0}]
-    hist2 = today + past2
-    hist3 = hist2 + [{"bv": 100, "time": 11.0}]
-    check("BV 累计不足 3 局不算纪录",
-          not summary._record_bvs(today, summary._pb_curve(past2), hist2))
-    check("BV 累计 ≥3 局且今天最快才算纪录",
-          summary._record_bvs(today, summary._pb_curve(past2), hist3)
-          == {id(today[0])})
-    same_bv = [{"bv": 100, "time": t} for t in (9.0, 10.0, 11.0)]
-    past = [{"bv": 100, "time": t} for t in (12.0, 13.0)]
-    check("同 BV 多局只认当天最快的那局，不认整组 BV",
-          summary._record_bvs(same_bv, summary._pb_curve(past), same_bv + past)
-          == {id(same_bv[0])})
-    tie = [{"bv": 100, "time": 10.0}]
-    check("平历史最快不算刷新纪录",
-          not summary._record_bvs(tie, summary._pb_curve(past2),
-                                  tie + past2 + past2))
-    first = [{"bv": 100, "time": 9.0 + i} for i in range(3)]
-    check("首日打这个 BV 满 3 局也不算纪录（没有历史可破）",
-          not summary._record_bvs(first, {}, first))
-    check("中位局保留 0（正好等于平时）",
-          summary._typical([{"bv": 100, "time": t}
-                            for t in (9.0, 10.0, 15.0)], {100: 10.0}) == 0.0)
 
-    # 退化边界：2/7 逐局、8/14 散点无节奏、15 全块
-    for n, want_scatter, want_rhythm in ((2, False, False), (7, False, False),
-                                         (8, True, False), (14, True, False),
-                                         (15, True, True)):
-        gs = _day_games(n)
-        seen = _seen_texts(lambda: summary.levels_detail_png(
-            [("e", "高级", row(games=n))], {"e": gs}, "0.36.0", "2026-11-15"))
-        check("%d 局：散点%s、节奏%s" % (n, "出" if want_scatter else "不出",
-                                        "出" if want_rhythm else "不出"),
-              ("BV × 用时" in seen) == want_scatter
-              and ("节奏" in seen) == want_rhythm)
-        check("%d 局：hero 位一直在" % n, "今天最好一局" in seen)
-
-    # 无历史 vs 有历史：状态表与摘要差的有无
-    gs = _day_games(12)
-    seen = _seen_texts(lambda: summary.levels_detail_png(
-        [("e", "高级", row(games=12))], {"e": gs}, "0.36.0", "2026-11-15"))
-    check("不传全量历史：不出状态表，也不炸", "近 7 扫雷日" not in seen)
-    hist = gs + _hist_games(gs)
-    seen = _seen_texts(lambda: summary.levels_detail_png(
-        [("e", "高级", row(games=12))], {"e": gs}, "0.36.0", "2026-11-15",
-        all_games=hist))
-    check("有历史：三指标表与中位局摘要差都出",
-          "近 7 扫雷日" in seen and "3BV/s" in seen and "stnb" in seen
-          and any("中位局比近 7 扫雷日" in s for s in seen))
-    check("有纪录时散点图例带空心环说明",
-          any("○ 新纪录" in s for s in seen))
-    check("小字红线：整卡没有「跨度 / 小时 / 分 / 历时」",
-          not any(w in s for s in seen for w in ("跨度", "小时", "分", "历时")))
-
-    # 慢榜已删：16 局出指标最佳，不再列「离自己 PB 最远」
-    gs = _day_games(16)
-    seen = _seen_texts(lambda: summary.levels_detail_png(
-        [("e", "高级", row(games=16))], {"e": gs}, "0.36.0", "2026-11-15",
-        all_games=gs + _hist_games(gs)))
-    check("16 局：bvs / stnb 今日最佳在，慢榜不在",
-          "bvs 最佳" in seen and "stnb 最佳" in seen
-          and not any("离自己 PB 最远" in s for s in seen)
-          and not hasattr(summary, "_rows_slow"))
-
-    # 指标 PB：三个指标各算各的，摘要行报刷新了哪几个
-    today = [dict(_day_games(1, bv0=150, base=55.0)[0], stnb=60.0)]
-    hist = today + [dict(today[0], time=60.0, stnb=50.0,
-                         t0=today[0]["t0"] - 86400 * 14)]
-    seen = _seen_texts(lambda: summary.levels_detail_png(
-        [("e", "高级", row(games=1))], {"e": today}, "0.36.0", "2026-11-15",
-        all_games=hist))
-    check("三指标 PB 各算各的（time / bvs / stnb 都刷新就都报）",
-          "刷新全期 PB：time / bvs / stnb" in seen)
-
-    # 往日的卡不偷看未来：明天更快的局不许进 PB 徽章 / 窗口
-    future = dict(today[0], time=50.0, t0=today[0]["t0"] + 86400)
-    seen = _seen_texts(lambda: summary.levels_detail_png(
-        [("e", "高级", row(games=1))], {"e": today}, "0.36.0", "2026-11-15",
-        all_games=hist + [future]))
-    check("往日卡 PB 徽章用今天之前的原 PB（60.000，不是未来的 50.000）",
-          "新级别 PB · 原 60.000" in seen
-          and not any("50.000" in s for s in seen))
-
-    # 级别 PB 门槛：4 BV 的 0.8 s 不许当参照
-    today = _day_games(1, bv0=150, base=55.0)
-    hist = today + [dict(today[0], bv=4, time=0.8,
-                         t0=today[0]["t0"] - 86400 * 14),
-                    dict(today[0], time=60.0,
-                         t0=today[0]["t0"] - 86400 * 14)]
-    seen = _seen_texts(lambda: summary.levels_detail_png(
-        [("e", "高级", row(games=1))], {"e": today}, "0.36.0", "2026-11-15",
-        all_games=hist))
-    check("新级别 PB 徽章用 ≥门槛的原 PB（60.000，不是 0.800）",
-          "新级别 PB · 原 60.000" in seen and "0.800" not in seen)
-    today = _day_games(1, bv0=50, base=20.0)
-    hist = today + [dict(today[0], bv=150, time=60.0,
-                         t0=today[0]["t0"] - 86400 * 14)]
-    seen = _seen_texts(lambda: summary.levels_detail_png(
-        [("e", "高级", row(games=1))], {"e": today}, "0.36.0", "2026-11-15",
-        all_games=hist))
-    check("最好一局低于门槛时只标 PB 与门槛，不报跨盘面差",
-          "级别 PB 60.000（≥100 BV）" in seen)
-
-    # 节奏段间比中位（不是平均）：一段里 [-10%, -10%, +90%] 应报快 10%
-    sh = summary._Sheet(summary.D_W, with_mascot=False)
-    gs = []
-    t0 = datetime(2026, 11, 15, 21, 0, 0).timestamp()
-    ratios = [-0.1, -0.1, 0.9] + [0.0] * 9
-    for i, d in enumerate(ratios):
-        gs.append({"bv": 100, "time": 10.0 * (1 + d), "t0": t0 + i * 60})
-    seen = _seen_texts(lambda: summary._segments(
-        sh, 30, 0, 480, gs, "#8f6ce8", {100: 10.0}))
-    check("节奏段内取中位（离群局不带偏整段）",
-          "比平时快 10%" in seen and "比平时慢 23%" not in seen)
-
-    # 有历史的整卡：宽度不变、字不溢边
-    gs = _day_games(16)
-    img = summary.levels_detail_png(
-        [("e", "高级", row(games=16))], {"e": gs}, "0.36.0", "2026-11-15",
-        all_games=gs + _hist_games(gs), with_mascot=False)
-    check("v4 整卡与总结卡同宽",
-          img.size[0] == int((summary.D_W + 2 * summary._Sheet.MARGIN)
-                             * summary.SCALE))
-    check("v4 整卡边缘没有字溢出去", not _ink_near_edge(img, 3))
+def _rounds(level, day, scores):
+    """scores 里的每项是 BV、秒、STNB 和风格。"""
+    t = datetime.fromisoformat(day).timestamp() + 12 * 3600
+    return [dict(level=level, bv=b, time=sec, stnb=stnb, style=style, t0=t+i)
+            for i, (b, sec, stnb, style) in enumerate(scores)]
 
 
-def test_pb_line():
-    """散点上的 PB 折线：只含今天之前的局，新纪录点落在线下方。"""
-    def scatter_args(fn):
-        got = {}
-        orig = summary._scatter
+def test_rating():
+    from datetime import date, timedelta
+    from daily_rating import LevelHistory, STICKER_NAMES
 
-        def wrap(*a, **kw):
-            got["a"] = a
-            return orig(*a, **kw)
-        summary._scatter = wrap
-        try:
-            fn()
-        finally:
-            summary._scatter = orig
-        return got.get("a")
+    def play(state, day, scores):
+        gs = _rounds(state.level, day, scores)
+        return state.assess(day, gs)
 
-    gs = _day_games(16)
-    hist = gs + _hist_games(gs)
-    seen = []
-    orig_text = summary._Sheet.text
+    def after(n):
+        return (date(2025, 1, 1) + timedelta(days=n)).isoformat()
 
-    def rec(self, x, y, s, *a, **kw):
-        seen.append(s)
-        return orig_text(self, x, y, s, *a, **kw)
-    summary._Sheet.text = rec
-    try:
-        args = scatter_args(lambda: summary.levels_detail_png(
-            [("e", "高级", row(games=16))], {"e": gs}, "0.36.0", "2026-11-15",
-            all_games=hist))
-    finally:
-        summary._Sheet.text = orig_text
-    pb_ref, recs = args[9], args[8]
-    legend = next(s for s in seen if s.startswith("● 今天"))
-    check("有历史：图例写「PB 线」（不写「今天之前」）",
-          "━ PB 线" in legend and "今天之前" not in legend)
-    check("PB 线逐 BV 等于今天之前的全期最快",
-          pb_ref and all(
-              abs(pb_ref[int(g["bv"])][0] - g["time"] * 1.15) < 1e-9
-              for g in gs))
-    check("新纪录点都在 PB 线下方（破墙看得见）",
-          recs and all(pb_ref[int(g["bv"])][0] > g["time"]
-                       for g in gs if id(g) in recs))
-    check("脚注写明 PB 线口径", any("PB 线 = 今天之前" in s for s in seen))
+    def standard(b, t, st=100):
+        return (b, t, st, "fl")
 
-    # 同一天同 BV 的普通局不能跟着破纪录局一起画成空心环。
-    same_bv = [{"bv": 100, "time": t} for t in (9.0, 10.0, 11.0)]
-    past = [{"bv": 100, "time": t} for t in (12.0, 13.0)]
-    recs = summary._record_bvs(same_bv, summary._pb_curve(past), same_bv + past)
-    dots = []
+    visited = set()
+    def expect(name, award):
+        check("分档 · " + name, award.kind == name)
+        visited.add(award.kind)
+        return award
 
-    class ScatterSheet:
-        def line(self, *a, **kw):
-            pass
+    state = LevelHistory("e")
+    expect("few", play(state, after(0), [standard(100, 20)]))
+    for i in range(1, 5):
+        a = play(state, after(i), [standard(100, x) for x in (15, 20, 20, 20)])
+        if i == 1:
+            expect("no_ref", a)
+    calm = expect("calm", play(state, after(5), [standard(100, 20)] * 4))
+    good = expect("good", play(state, after(6), [standard(100, 17)] * 4))
+    for award, choices in [(calm, {"zhongli-tea", "venti-hum", "woyanisha-hum"}),
+                           (good, {"klee-like", "yoimiya-wink"})]:
+        picks = [award.sticker(after(i), "e") for i in range(32)]
+        check("同日重复出图稳定，候选均可出现 · " + award.kind,
+              set(picks) == choices and picks == [award.sticker(after(i), "e") for i in range(32)])
 
-        def text(self, *a, **kw):
-            pass
+    for lv, bv, floor in [("b", 13, 120), ("i", 55, 25), ("e", 153, 10)]:
+        for depth in (floor-1, floor):
+            state = LevelHistory(lv)
+            play(state, after(0), [standard(bv, 10), standard(bv, 12)])
+            play(state, after(1), [standard(bv, 11)] * depth)
+            a = play(state, after(2), [standard(bv, 9)])
+            check(lv + " 的久攻门槛只数两端日期之间的同格完成局", (a.kind == "deep_cell") == (depth == floor))
+        visited.add(a.kind)
 
-        def dot(self, *a):
-            dots.append(a)
+    base = [standard(105, 10), standard(105, 11), (105, 14, 90, "nf"), (105, 15, 90, "nf")]
+    state = LevelHistory("e")
+    play(state, after(0), base)
+    expect("nflead", play(state, after(1), [(105, 9, 110, "nf")]))
+    state = LevelHistory("e")
+    play(state, after(0), base + [(105, 10, 90, None)])
+    a = play(state, after(1), [(105, 9, 110, "nf")])
+    check("旧总榜有未知风格并列时不宣称反超插旗", a.kind != "nflead")
+    for tied in (True, False):
+        state = LevelHistory("e")
+        play(state, after(0), [standard(105, 10), standard(105, 11)])
+        gs = _rounds("e", after(1), [standard(105, 9), standard(105, 8)])
+        if tied:
+            gs[1]["t0"] = gs[0]["t0"]
+        a = state.assess(after(1), list(reversed(gs)))
+        check("连破按时间顺序，相同时间戳只取一次", (a.kind == "chain") == (not tied))
+    visited.add(a.kind)
 
-    summary._scatter(ScatterSheet(), 0, 0, 300, 100, same_bv, {},
-                     "#8f6ce8", recs, summary._pb_curve(past))
-    rings = [d for d in dots if d[2] == 3.4]
-    check("同 BV 多局只有真正破纪录的一局画空心环",
-          len(rings) == 1 and rings[0][1] == max(d[1] for d in dots))
+    grid = [standard(b, 40) for b in (102, 105, 109)]
+    for delay, force_record in [(31, False), (370, False), (31, True)]:
+        state = LevelHistory("e")
+        play(state, after(0), [standard(100, 10)] + grid * 2)
+        for i in range(1, 31):
+            play(state, after(i), grid)
+        new = [standard(b, 35) for b in (102, 105, 109)]
+        a = play(state, after(delay), new + ([standard(100, 9)] if force_record else []))
+        if not force_record:
+            expect("vault" if delay > 365 else "harvest", a)
+        check("单日格数新高可叠加在丰收、宝箱或级别纪录上", a.badge.endswith("→ 3 格"))
 
-    seen = _seen_texts(lambda: summary.levels_detail_png(
-        [("e", "高级", row(games=16))], {"e": gs}, "0.36.0", "2026-11-15"))
-    args = scatter_args(lambda: summary.levels_detail_png(
-        [("e", "高级", row(games=16))], {"e": gs}, "0.36.0", "2026-11-15"))
-    legend = next(s for s in seen if s.startswith("● 今天"))
-    check("无历史：不画 PB 线，图例也不提",
-          not args[9] and "PB 线" not in legend)
+    old = [standard(100, 20, 100), standard(200, 30, 90), standard(100, 30, 130), standard(120, 26, 80)]
+    for kind, scores in [
+        ("rec_time", [standard(100, 19, 110)]), ("rec_bvs", [standard(180, 25, 120)]),
+        ("rec_stnb", [standard(100, 25, 140)]), ("split", [standard(100, 19, 110), standard(180, 25, 100)]),
+        ("double", [standard(135, 18, 120), standard(100, 25, 140)]),
+        ("triple", [standard(135, 18, 140)])]:
+        state = LevelHistory("e")
+        for i in range(5):
+            play(state, after(i), old)
+        expect(kind, play(state, after(5), scores))
+    for lv, depth in (("b", 1200), ("i", 550), ("e", 200)):
+        state = LevelHistory(lv)
+        play(state, after(0), old)
+        for i in range(1, 9):
+            play(state, after(i), [standard(100, 28)] * (depth // 8 + (i <= depth % 8)))
+        award = expect("rec_hold", play(state, after(40), [standard(100, 19, 110)]))
+        check(lv + " 久违纪录按该级门槛与活跃日判断", award.weight == 1)
 
-    future = dict(gs[0], time=1.0, t0=gs[0]["t0"] + 86400 * 2)
-    args = scatter_args(lambda: summary.levels_detail_png(
-        [("e", "高级", row(games=16))], {"e": gs}, "0.36.0", "2026-11-15",
-        all_games=hist + [future]))
-    check("未来的更快局不进 PB 线",
-          abs(args[9][int(gs[0]["bv"])][0] - gs[0]["time"] * 1.15) < 1e-9)
+    # 已有足够个人样本时门槛会上调，历史不足仍用级别底线。
+    for n_hist in (29, 30):
+        state = LevelHistory("i")
+        play(state, after(0), [standard(55, 10), standard(55, 12)])
+        play(state, after(1), [standard(55, 11)] * 25)
+        state.depths.extend([60] * n_hist)
+        a = play(state, after(2), [standard(55, 9)])
+        check("同格个人门槛从第 30 个既有样本起生效", (a.kind == "deep_cell") == (n_hist < 30))
+    for n_hist in (7, 8):
+        state = LevelHistory("e")
+        play(state, after(0), old)
+        for i in range(1, 9):
+            play(state, after(i), [standard(100, 28)] * 25)
+        state.record_waits.extend([500] * n_hist)
+        a = play(state, after(40), [standard(100, 19, 110)])
+        check("单项个人门槛从第 8 个既有纪录日起生效", a.kind == ("rec_hold" if n_hist == 7 else "rec_time"))
+    state = LevelHistory("e")
+    play(state, after(0), [standard(200, 1), standard(105, 10), standard(105, 15)])
+    for i in range(1, 6):
+        play(state, after(i), [standard(105, 13)] * 4)
+    a = play(state, after(6), [standard(105, v) for v in (9.8, 10.5, 10.4, 10.6)])
+    check("久攻一格与整体提速同日，AVG 优先", a.kind == "good")
+    state = LevelHistory("e")
+    play(state, after(0), old * 5)
+    a = play(state, after(1), [standard(135, 18, 140)])
+    check("短档填榜允许留底，达到局数但仅 1 个既往活跃日时不庆祝级别纪录",
+          not a.kind.startswith("rec_") and a.kind not in ("split", "double", "triple"))
+    check("16 个主分支都可到达", visited == set(summary.daily_rating.STATES))
+    check("全部表情均可按最终显示尺寸加载",
+          len(STICKER_NAMES) == 19 and all(summary._detail_sticker(k).size == (144, 144) for k in STICKER_NAMES))
+
+
+def test_scorecard():
+    lv, day = "e", "2026-11-15"
+    good = _day_games(5, day, 100)
+    below = dict(good[0], bv=4, time=.8)
+    wrong = dict(good[0], mode="5", time=.5)
+    games = good + [below, wrong]
+    past = _hist_games(good)
+    future = dict(good[0], time=1, t0=good[0]["t0"] + 86400)
+    past[0]["mtime"] = past[0].pop("t0")
+    args = ([(lv, "高级", row(games=7))], {lv: games}, day)
+    card, = summary._scorecards(*args, all_games=past + games + [future])
+    check("只统计标准局，门槛以下仍计入完成数", len(card.games) == 6 and len(card.rated) == 5)
+    check("历史只取日期之前且兼容 mtime", len(card.history) == len(past) and future not in card.history)
+    seen = _seen_texts(lambda: summary.levels_detail_png(args[0], args[1], day=day, all_games=past))
+    check("有门槛及三指标的当日最佳和 AVG", all(t in seen for t in
+          ("当日最佳", "当日 AVG", "用时 / s", "3BV/s", "STNB", "5 局计入统计 · BV ≥ 100")))
+    check("今日表只用达标局，旧复盘块退场", "20.000" in seen and "0.800" not in seen
+          and all(k not in seen for k in ("节奏", "最快 5 局", "这一天的每一局")))
+    check("有历史时保留两条参考线及新 PB 图例",
+          all(t in seen for t in ("历史 PB", "近 7 个扫雷日中位", "总榜新 PB")))
+    check("无标准局时不出图", summary.levels_detail_png(args[0], {lv: [wrong]}, day=day) is None)
+    seen = _seen_texts(lambda: summary.levels_detail_png(args[0], {lv: [below]}, day=day))
+    check("没有达标局时三项指标显示缺值", seen.count("—") == 6 and "短打留影" not in seen)
+    gs = [dict(good[0], time=t) for t in (9., 10., 11.)]
+    past = [dict(good[0], time=t) for t in (12., 13.)]
+    pb = summary._pb_curve(past)
+    recs = summary._record_bvs(gs, pb, past)
+    check("同一 BV 只标真正打破旧成绩的那一局", recs == {id(gs[0])})
+    check("以前只有一局时当天打再多也不算成熟格", not summary._record_bvs(gs, pb, past[:1]))
+    check("追平和新格不会获得 PB 环", not summary._record_bvs(past[:1], pb, past)
+          and not summary._record_bvs(gs, {}, []))
+    trace = summary._Sheet(540, False)
+    summary._scatter(trace, 50, 20, 400, 100, gs, {100: 600.}, "#8f6ce8", recs, {100: (12., past[0])})
+    check("较慢的参考线计入纵轴且最快新 PB 保留空心环",
+          any(op[0]=="t" and op[3]=="618.00 s" for op in trace.ops)
+          and not any(op[0]=="e" and op[3]==3.2 for op in trace.ops))
+    # 两个级别竞争主贴纸时只出一个，较低优先级那一栏仍显示自己的标签。
+    from unittest.mock import patch
+    c1 = card
+    c2 = summary._LevelCard("b", "初级", good, good, [], [],
+                            summary.daily_rating.Award("harvest", badge="单日 PB 格数新高 · 2 → 3 格"))
+    c1.award = summary.daily_rating.Award("double")
+    with patch.object(summary, "_scorecards", return_value=[c2, c1]), \
+            patch.object(summary, "_detail_sticker", wraps=summary._detail_sticker) as sticker:
+        seen = _seen_texts(lambda: summary.levels_detail_png(args[0], args[1], day=day))
+    check("跨级只显示优先级最高的贴纸，格数新高仍在本级",
+          sticker.call_count == 1 and sticker.call_args.args == ("itto-victory",) and c2.award.badge in seen)
+    first_table = seen.index("初级")
+    check("标题和日期后直接进入成绩单，各分支不显示名称或原因",
+          first_table == 2 and "一局双破" not in seen and "PB 丰收" not in seen)
 
 
 def test_clipboard_free():
@@ -642,9 +551,8 @@ def main():
     test_helpers()
     test_mascot()
     test_accent()
-    test_detail_blocks()
-    test_detail_v4()
-    test_pb_line()
+    test_rating()
+    test_scorecard()
     test_clipboard_free()
     test_sheet_off()
     test_none_hooks()

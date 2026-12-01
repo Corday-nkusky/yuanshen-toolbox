@@ -4860,9 +4860,7 @@ class App(tk.Tk):
     def _daily_menu(self, iid, menu):
         """每日页的右键菜单：总结 / 详细总结 × 这一级 / 当天全部级别。
 
-        只有图片，没有文本 —— 文本那版没人用，两个入口都只出图，所以标签里
-        不再写「图片」二字。详细版多给「用时 / stnb 走势」「用时分布」
-        「最快 5 局 / stnb 最低 5 局」与「前半程 / 后半程、FL / NF 平均」。
+        详细成绩单按级别展示三指标、折线图和当天的录像评价。
         """
         row = self.tbl_daily._row_of(iid) if hasattr(self, "tbl_daily") else {}
         day = row.get("date")
@@ -8289,7 +8287,7 @@ class App(tk.Tk):
 def main():
     if "--selftest" in sys.argv[1:]:
         # 打包后自检用：证明这份 exe 能启动、能解包，然后立刻退出。
-        # 不建窗口、不扫录像，只往 %TEMP% 写一行回执；build.cmd 靠这个文件
+        # 不建窗口、不扫录像，只往 %TEMP% 写自检回执；build.cmd 靠这个文件
         # 判断产物有没有被安全软件当场拦掉（被拦时进程起不来，回执也不会出现）。
         try:
             out = os.path.join(os.environ.get("TEMP") or ".", "ytb-selftest.txt")
@@ -8328,14 +8326,29 @@ def main():
             # 详细版（每日页右键「详细总结」）走复盘卡版式，打包后同样要能跑
             det = "detail_png=?"
             try:
-                g6 = [{"time": 10.0 + i, "bv": 30 + i, "style": "nf",
+                g6 = [{"time": 10.0 + i, "bv": 130 + i, "style": "nf",
                        "stnb": 30.0 + i * 2.0, "t0": 1763200000.0 + i * 60}
                       for i in range(6)]
                 img4 = summary.levels_detail_png(
                     [("e", "高级", probe)], {"e": g6}, APP_VER, "2026-11-17")
                 det = "detail_png=%dx%d" % img4.size
+                names = summary.daily_rating.STICKER_NAMES
+                missing = sorted(name for name in names if summary._detail_sticker(name) is None)
+                det += "\ndetail_stickers=%d/%d" % (len(names) - len(missing), len(names))
+                det += "\ndetail_assets=" + ("ok" if names and not missing else "missing " + ", ".join(missing))
             except Exception as e:              # noqa: BLE001
                 det = "detail_png=ERR %r" % (e,)
+            # 走实际复制路径的位图编码，用非对称的小图验证行顺序和补齐字节。
+            try:
+                import io
+                from PIL import Image
+                sample = Image.new("RGB", (3, 2), "white")
+                sample.putpixel((0, 1), (24, 64, 192))
+                with Image.open(io.BytesIO(summary.clipboard_dib(sample))) as restored:
+                    same = restored.size == sample.size and restored.convert("RGB").tobytes() == sample.tobytes()
+                dib = "summary_dib=ok" if same else "summary_dib=BAD"
+            except Exception as e:              # noqa: BLE001
+                dib = "summary_dib=ERR %r" % (e,)
             # 本地 NF/FL 全靠 ms-toollib 重演；打包后它若加载失败会静默降级成
             # 「仅按文件名」（整批本地局风格「?」、NF 只剩网站），回执必须报出来
             try:
@@ -8365,9 +8378,9 @@ def main():
             except Exception as e:              # noqa: BLE001
                 lite = "evf_lite=ERR %r" % (e,)
             with open(out, "w", encoding="utf-8") as fh:
-                fh.write("version=%s\nfrozen=%s\n%s\n%s\n%s\n%s\n%s\n%s\n"
+                fh.write("version=%s\nfrozen=%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n"
                          % (APP_VER, bool(getattr(sys, "frozen", False)), png, mk,
-                            lvl, det, lib, lite))
+                            lvl, det, dib, lib, lite))
         except Exception:
             pass
         return

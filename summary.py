@@ -4,10 +4,8 @@
 按钮都要用，两处各写一遍出图，迟早出现一张卡是 37 局、另一张是 36 局这种事。
 
 口径：总结卡全部来自 core.daily_rows()（一天 = 本地 00:00–24:00，按开始时刻
-归日；平均是算术平均）。详细版是复盘卡，围绕 time / 3BV/s / stnb 三指标，
-对照窗口 = 近 WINDOW_DAYS 个扫雷日（见 levels_detail_png 与它上面的纯函数）：
-参考线 = 窗口内同 BV 中位，PB 线 = 今天之前同 BV 全期最快，状态表整表 ≥门槛 BV，
-PB / BV 纪录 = 全期口径。
+归日，平均是算术平均）。详细版按级别展示三指标最佳、AVG 和 BV × 用时图。
+分档由 daily_rating 逐日回放，图上的参考线取当天以前的录像。
 这里只排版与算这些口径，不碰扫描与缓存。
 
 图片为什么用 PIL 画而不是截窗口：截图带窗口边框、跟着 DPI 走、窗口被挡住
@@ -16,6 +14,10 @@ PB / BV 纪录 = 全期口径。
 """
 
 import ctypes
+import math
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from functools import lru_cache
 import io
 import os
 import sys
@@ -23,6 +25,7 @@ from ctypes import wintypes
 from datetime import datetime
 
 import core
+import daily_rating
 
 # 与 app.LEVEL_ACCENT 一致（test_summary 会比对，改一处忘另一处会红）。
 LEVEL_ACCENT = {
@@ -417,10 +420,7 @@ def levels_png(items, ver="", day="", now=None, with_mascot=True):
 
 
 def _median(vals):
-    """中位数；空列表返回 None（调用方写「—」，不写 0）。
-
-    不过滤 0：详细版会把「相对平时的倍数」送进来，0（正好等于平时）是合法值。
-    """
+    """中位数，空序列返回 None。"""
     vals = sorted(v for v in vals if v is not None)
     n = len(vals)
     if not n:
@@ -430,19 +430,9 @@ def _median(vals):
     return (vals[n // 2 - 1] + vals[n // 2]) / 2.0
 
 
-def _by_time(games):
-    """按开始时刻**升序**。
-
-    core.daily_games 给的是倒序（新的在前，界面上要这样列），但走势图必须从
-    第一局画到最后一局，直接拿倒序画就成了「时间反着流」。
-    """
-    return sorted(games, key=lambda g: g.get("t0") or 0)
+WINDOW_DAYS = 7
 
 
-# ------------------------------------------------- 详细版的复盘口径（纯函数）
-# 所有「快 / 慢」判断都除过盘面：用时只同 BV 可比，3BV 是运气不是实力。
-# 参考线 = 窗口内同 BV 的中位用时（平时节奏）；PB / 纪录 = 同 BV 全期最快。
-# bvs / stnb 进状态表（整表 ≥门槛），平均受盘面组合影响，靠盘运行一起读。
 def _pb_curve(games, min_bv=None):
     """每个 BV 的全期最快。返回 {bv: (time, game)}。"""
     out = {}
@@ -473,17 +463,9 @@ def _med_curve(games, win=1):
     return out
 
 
-def _record_bvs(games, pb_ex, all_games, min_n=3):
-    """今天刷新 BV 纪录的具体局，返回 {id(game)}（该 BV 累计至少 min_n 局）。
-
-    pb_ex 只含今天之前的局：平历史最快不算刷新，第一次打这个 BV 也不算。
-    不设门槛的话「第一次打这个 BV」也会被叫作纪录。同 BV 有多局时只返回
-    当天最快的那局；调用方必须按局匹配，不能把同 BV 的其他局也标成纪录。
-    """
-    cnt = {}
-    for g in all_games:
-        bv = int(g.get("bv") or 0)
-        cnt[bv] = cnt.get(bv, 0) + 1
+def _record_bvs(games, pb_ex, history):
+    """历史同 BV 至少两局才标 PB，空心环只标当日严格刷新的最佳录像。"""
+    cnt = Counter(g["bv"] for g in history)
     best = {}
     for g in games:
         bv = int(g.get("bv") or 0)
@@ -492,7 +474,7 @@ def _record_bvs(games, pb_ex, all_games, min_n=3):
             best[bv] = (t, g)
     hit = set()
     for bv, (t, g) in best.items():
-        if cnt.get(bv, 0) < min_n:
+        if cnt[bv] < 2:
             continue
         cur = pb_ex.get(bv)
         if cur and t < cur[0] - 1e-9:
@@ -500,55 +482,6 @@ def _record_bvs(games, pb_ex, all_games, min_n=3):
     return hit
 
 
-def _vs_usual(g, med):
-    """这一局相对平时快慢（-0.07 = 比平时快 7%）；没有参考线返回 None。"""
-    ref = med.get(int(g.get("bv") or 0))
-    if not ref or not g.get("time"):
-        return None
-    return g["time"] / ref - 1.0
-
-
-def _typical(games, med):
-    """中位局相对平时的快慢：对极值局不敏感，代表「典型一局」的状态。"""
-    return _median([_vs_usual(g, med) for g in games])
-
-
-# 对照窗口 = 近 WINDOW_DAYS 个扫雷日（该级别有完成局的日子）。进步曲线上
-# 和很久以前比平均没有意义；自然日 30 天会把停玩期也算进「平时」。
-WINDOW_DAYS = 7
-
-
-def _play_window(hist_ex, k=WINDOW_DAYS):
-    """今天之前最近 k 个扫雷日的局（hist_ex 已按日期截断在今天之前）。"""
-    days = sorted({core.day_text(g.get("t0") or 0) for g in hist_ex},
-                  reverse=True)[:k]
-    keep = set(days)
-    return [g for g in hist_ex if core.day_text(g.get("t0") or 0) in keep]
-
-
-def _mean(vals):
-    vals = [v for v in vals if v is not None]
-    return sum(vals) / len(vals) if vals else None
-
-
-def _metric(g, key):
-    """玩家语言的三指标：time / bvs（3BV/s）/ stnb。"""
-    if key == "time":
-        return float(g["time"])
-    if key == "bvs":
-        return g["bv"] / float(g["time"])
-    return g.get("stnb")
-
-
-def _best(pool, key):
-    vals = [_metric(g, key) for g in pool]
-    vals = [v for v in vals if v is not None]
-    if not vals:
-        return None
-    return min(vals) if key == "time" else max(vals)
-
-
-# ------------------------------------------------------- 详细版的绘图小元件
 def _mix(c1, c2, t):
     """把 c1 往 c2 混 t（0~1），做散点的淡色。"""
     a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
@@ -592,10 +525,12 @@ def _scatter(sh, x, y, w, h, games, ref, accent, recs, pb_ref=None):
     pin = [(b, v) for b, v in ref.items() if x0 <= b <= x1]
     if pin:
         y0 = min(y0, min(v for _b, v in pin))
+        y1 = max(y1, max(v for _b, v in pin))
     ppb = ([(b, t) for b, (t, _g) in pb_ref.items() if x0 <= b <= x1]
            if pb_ref else [])
     if ppb:
         y0 = min(y0, min(t for _b, t in ppb))
+        y1 = max(y1, max(t for _b, t in ppb))
     y0 = y0 * 0.94
     y1 = y1 * 1.03
     if y1 - y0 < 0.05:
@@ -611,15 +546,15 @@ def _scatter(sh, x, y, w, h, games, ref, accent, recs, pb_ref=None):
         yy = y + h * i / 2.0
         sh.line(x, yy, x + w, yy, C_RULE if i else C_LINE)
     # 纵轴数字放在绘图区外的留白里，点上的标注永远不会压到它
-    sh.text(x - 6, y - 1, "%.2f s" % y1, 9.5, C_DIM, anchor="rt")
-    sh.text(x - 6, y + h - 11, "%.2f s" % y0, 9.5, C_DIM, anchor="rt")
-    sh.text(x, y + h + 5, "%d BV" % x0, 9.5, C_DIM)
-    sh.text(x + w, y + h + 5, "%d BV" % x1, 9.5, C_DIM, anchor="rt")
+    sh.text(x - 6, y - 1, "%.2f s" % y1, 11, DETAIL_DIM, anchor="rt")
+    sh.text(x - 6, y + h - 11, "%.2f s" % y0, 11, DETAIL_DIM, anchor="rt")
+    sh.text(x, y + h + 5, "%d BV" % x0, 11, DETAIL_DIM)
+    sh.text(x + w, y + h + 5, "%d BV" % x1, 11, DETAIL_DIM, anchor="rt")
     if ppb:
         pb_pts = sorted((fx(b), fy(t)) for b, t in ppb)
-        pbc = _mix(accent, CARD_BG, 0.7)
+        pbc = _mix(accent, CARD_BG, 0.46)
         for a, b in zip(pb_pts, pb_pts[1:]):
-            sh.line(a[0], a[1], b[0], b[1], pbc, 1.2)
+            sh.line(a[0], a[1], b[0], b[1], pbc, 1.4)
     if pin:
         _dash_poly(sh, sorted((fx(b), fy(t)) for b, t in pin), C_DIM, 1.0)
     soft = _mix(accent, CARD_BG, 0.45)
@@ -634,342 +569,213 @@ def _scatter(sh, x, y, w, h, games, ref, accent, recs, pb_ref=None):
             sh.dot(fx(bv), fy(t), 2.0, soft)
     best = min(games, key=lambda g: g["time"])
     bp = (fx(int(best["bv"])), fy(float(best["time"])))
-    sh.dot(bp[0], bp[1], 3.2, accent)
+    if id(best) not in recs:
+        sh.dot(bp[0], bp[1], 3.2, accent)
     lab = "%.3f s" % best["time"]
+    label_color = _mix(accent, DETAIL_INK, .52)
     if bp[0] > x + w - 78:
-        sh.text(bp[0] - 7, bp[1] - 14, lab, 9.5, accent, True, anchor="rb")
+        sh.text(bp[0] - 7, bp[1] - 14, lab, 11, label_color, True, anchor="rb")
     elif bp[1] < y + 18:
-        sh.text(bp[0] + 7, bp[1] + 13, lab, 9.5, accent, True, anchor="lb")
+        sh.text(bp[0] + 7, bp[1] + 13, lab, 11, label_color, True, anchor="lb")
     else:
-        sh.text(bp[0] + 7, bp[1] - 14, lab, 9.5, accent, True, anchor="lb")
+        sh.text(bp[0] + 7, bp[1] - 14, lab, 11, label_color, True, anchor="lb")
     return True
 
 
-def _rows_fast(sh, x, y, w, games, accent, recs=(), n=5):
-    """最快 n 局：用时 · 3BV · 新纪录标 · 完成方式。返回写了几行。"""
-    pool = sorted([g for g in games if g.get("time")],
-                  key=lambda g: g["time"])[:n]
-    for i, g in enumerate(pool):
-        ry = y + i * 21
-        sh.text(x, ry, "%.3f" % g["time"], 12, C_INK, True)
-        sh.text(x + 58, ry + 1, "%d BV" % int(g.get("bv") or 0), 10.5, C_DIM)
-        if id(g) in recs:
-            sh.text(x + 104, ry + 1, "新纪录", 9.5, accent, True)
-        st = core.STYLE_CN.get(g.get("style"))
-        if st:
-            sh.text(x + w, ry + 1, st, 10.5, accent, True, anchor="rt")
-    return len(pool)
+
+# ----------------------------------------------------------- 详细成绩单
+DETAIL_INK = "#332b45"
+DETAIL_DIM = "#62566f"
+DETAIL_LINE = "#e9e2eb"
+DETAIL_LEVEL = {"b": ("#943957", "#fbe9f0"),
+                "i": ("#3d648d", "#eaf2fa"),
+                "e": ("#70508d", "#f0eaf7")}
 
 
-def _highlights(sh, x, y, pool, accent):
-    """今日 bvs / stnb 最佳局：指标大字 + 用时 · BV · 钟点。慢局不列 ——
-    盘面难度不是 BV 唯一决定的，数据差的局常常是数据反映不了的问题。"""
-    ry = y
-    for key, lab, fmt in (("bvs", "bvs 最佳", "%.2f /s"),
-                          ("stnb", "stnb 最佳", "%.2f")):
-        g = max(pool, key=lambda x: _metric(x, key) or 0)
-        sh.text(x, ry, lab, 10.5, C_DIM)
-        sh.text(x + 60, ry, fmt % (_metric(g, key) or 0), 13, accent, True)
-        sh.text(x, ry + 17, "%.3f s · %d BV · %s"
-                % (g["time"], int(g["bv"]),
-                   core.clock_text(g.get("t0") or 0)[:5]), 10.5, C_DIM)
-        ry += 42
-    return 84
+@dataclass
+class _LevelCard:
+    level: str
+    name: str
+    games: list
+    rated: list
+    history: list
+    window: list
+    award: daily_rating.Award
 
 
-def _rows_all(sh, x, y, w, games, accent, med, n=14):
-    """逐局列出（局少时用）：时刻 · 用时 · 3BV · 相对平时 · 完成方式。"""
-    seq = _by_time(games)[:n]
-    for i, g in enumerate(seq):
-        ry = y + i * 21
-        sh.text(x, ry, core.clock_text(g.get("t0") or 0)[:5], 11, C_DIM)
-        sh.text(x + 52, ry, "%.3f s" % g["time"], 12, C_INK, True)
-        sh.text(x + 130, ry + 1, "%d BV" % int(g.get("bv") or 0), 10.5, C_DIM)
-        d = _vs_usual(g, med)
-        if d is not None:
-            sh.text(x + 185, ry + 1, "%+.0f%%" % (d * 100), 10.5,
-                    accent if d < 0 else C_DIM, d < 0)
-        st = core.STYLE_CN.get(g.get("style"))
-        if st:
-            sh.text(x + w, ry + 1, st, 10.5, accent, True, anchor="rt")
-    return len(seq)
+def _standard_finish(g):
+    return (not g.get("fail") and g.get("completed") is not False
+            and g.get("mode") in (None, "", "0", 0)
+            and (g.get("bv") or 0) > 0 and (g.get("time") or 0) > 0
+            and math.isfinite(g["time"]))
 
 
-def _segments(sh, x, y, w, games, accent, med, seg=4):
-    """按局数均分切段（不按钟点：深夜刷局和白天散打切出来没法看）。
-
-    段间比「中位局相对平时」：段与段的 BV 组合不同，直接比时间不公平。
-    """
-    seq = _by_time(games)
-    if len(seq) < seg * 3:
-        return 0
-    per = len(seq) // seg
-    rows = []
-    for i in range(seg):
-        part = seq[i * per:(i + 1) * per] if i < seg - 1 else seq[i * per:]
-        ds = [_vs_usual(g, med) for g in part]
-        d = _median([x for x in ds if x is not None])
-        if d is None:
+def _scorecards(items, games_by_level, day, all_games=None):
+    # 与每日页、PB 页一致，已勾选目录共同构成一份本地档案。比赛编号或改名不会截断历史。
+    today = {lv: [g for g in games_by_level.get(lv, ()) if _standard_finish(g)]
+             for lv, _, row in items if row and lv in core.LEVELS}
+    history = {lv: defaultdict(list) for lv in today if today[lv]}
+    if not history:
+        return []
+    for g in all_games or ():
+        lv = g.get("level")
+        if lv in history and _standard_finish(g):
+            when = core.day_text(daily_rating.stamp(g))
+            if when and when < day:
+                history[lv][when].append(g)
+    cards = []
+    for lv, name, _ in items:
+        if lv not in history:
             continue
-        rows.append((core.clock_text(part[0]["t0"])[:5], len(part), d))
-    for i, (clk, n, d) in enumerate(rows):
-        ry = y + i * 21
-        sh.text(x, ry, "%s 起" % clk, 10.5, C_DIM)
-        sh.text(x + 80, ry, "%d 局" % n, 11, C_INK)
-        if d <= -0.005:
-            sh.text(x + 140, ry, "比平时快 %.0f%%" % (-d * 100), 11,
-                    accent, True)
-        elif d >= 0.005:
-            sh.text(x + 140, ry, "比平时慢 %.0f%%" % (d * 100), 11, C_DIM)
+        games, days = today[lv], history[lv]
+        gate = core.BV_MIN_DEFAULT[lv]
+        state = daily_rating.LevelHistory(lv)
+        dates = sorted(days)
+        for previous in dates:
+            past = days[previous]
+            state.assess(previous, [g for g in past if g["bv"] >= gate], details=False)
+        rated = [g for g in games if g["bv"] >= gate]
+        result = state.assess(day, rated)
+        cards.append(_LevelCard(lv, name, games, rated, [g for d in dates for g in days[d]],
+                                [g for d in dates[-WINDOW_DAYS:] for g in days[d]], result))
+    return cards
+
+
+@lru_cache(maxsize=len(daily_rating.STICKER_NAMES))
+def _detail_sticker(stem):
+    from PIL import Image
+    for root in _mascot_dirs():
+        try:
+            with Image.open(os.path.join(root, "stickers", stem + ".png")) as src:
+                return src.convert("RGBA").resize((_px(72), _px(72)), Image.LANCZOS)
+        except OSError:
+            continue
+    return None
+
+
+def _detail_table(sh, y, card, prefix, compact):
+    lv = card.level
+    fg, bg = DETAIL_LEVEL[lv]
+    right = sh.W - PAD
+    sh.rect(PAD, y, 54, 27, bg, 13)
+    sh.text(PAD + 27, y + 13, card.name, 15, fg, True, anchor="mm")
+    sample = "%d 局计入统计 · BV ≥ %d" % (len(card.rated), core.BV_MIN_DEFAULT[lv])
+    sh.text(right, y + 7, sample, 12, DETAIL_DIM, anchor="rt")
+    sh.text(PAD + 66, y + 5, "完成 %d 局" % len(card.games), 15, DETAIL_INK, True)
+    y += 41
+    if card.award.badge:
+        badge = card.award.badge
+        sh.rect(PAD, y, sh.text_w(badge, 12, True) + 18, 22, "#fff2dc", 9)
+        sh.text(PAD + 9, y + 4, badge, 12, "#82561e", True)
+        y += 31
+    mid = PAD + 287
+    sh.rect(PAD, y, right - PAD, 30, bg, 6)
+    for x, label, anchor in [(PAD + 12, "指标", "lt"), (mid, prefix + "最佳", "rt"),
+                             (right - 12, prefix + " AVG", "rt")]:
+        sh.text(x, y + 8, label, 13, DETAIL_DIM, True, anchor=anchor)
+    y += 30
+    height = 39 if compact else 49
+    for key in daily_rating.METRICS:
+        values = [daily_rating.metric(g, key, lv) for g in card.rated]
+        best = (min(values) if key == "time" else max(values)) if values else None
+        avg = sum(values) / len(values) if values else None
+        fmt = "%.3f" if key == "time" else "%.2f"
+        sh.text(PAD + 12, y + height / 2, "用时 / s" if key == "time" else daily_rating.METRIC_NAMES[key],
+                16, DETAIL_INK, anchor="lm")
+        sh.text(mid, y + height / 2, fmt % best if values else "—", 22 if compact else 24, fg, True, anchor="rm")
+        sh.text(right - 12, y + height / 2, fmt % avg if values else "—", 19, DETAIL_INK, anchor="rm")
+        sh.line(PAD + 10, y + height - 1, right - 10, y + height - 1, DETAIL_LINE)
+        y += height
+    return y
+
+
+def _detail_chart(sh, y, card, compact):
+    if len(card.games) < 3:
+        return y
+    accent = LEVEL_ACCENT[card.level][0]
+    med = _med_curve(card.window)
+    pb = _pb_curve(card.history)
+    recs = _record_bvs(card.games, pb, card.history)
+    y += 22
+    sh.text(PAD, y, "BV × 用时", 17, DETAIL_INK, True)
+    legend = [("当日", "today")]
+    if pb:
+        legend.append(("历史 PB", "pb"))
+    if med:
+        legend.append(("近 7 个扫雷日中位", "median"))
+    if recs:
+        legend.append(("总榜新 PB", "record"))
+    x = sh.W - PAD - sum(17 + sh.text_w(label, 11) + 9 for label, _ in legend) + 9
+    for label, mark in legend:
+        cy = y + 10
+        if mark == "median":
+            sh.line(x, cy, x + 5, cy, C_DIM)
+            sh.line(x + 8, cy, x + 13, cy, C_DIM)
+        elif mark == "pb":
+            sh.line(x, cy, x + 13, cy, _mix(accent, CARD_BG, .46), 1.5)
         else:
-            sh.text(x + 140, ry, "与平时持平", 11, C_DIM)
-    return len(rows)
+            sh.dot(x + 7, cy, 3, accent)
+            if mark == "record":
+                sh.dot(x + 7, cy, 1.7, CARD_BG)
+        sh.text(x + 17, y + 4, label, 11, DETAIL_DIM)
+        x += 17 + sh.text_w(label, 11) + 9
+    h = 126 if compact else 171
+    _scatter(sh, PAD + 48, y + 34, sh.W - PAD * 2 - 50, h, card.games, med, accent, recs, pb)
+    bottom = y + 34 + h + 27
+    if len(card.rated) < len(card.games):
+        sh.text(PAD, bottom, "图含全部 %d 局，表格只计达标局。" % len(card.games), 11, DETAIL_DIM)
+        bottom += 20
+    return bottom
 
 
 def levels_detail_png(items, games_by_level, ver="", day="", now=None,
                       with_mascot=True, all_games=None):
-    """详细版 = 一天的复盘卡，围绕玩家语言的三指标（time / 3BV/s / stnb），
-    对照窗口 = 近 WINDOW_DAYS 个扫雷日（进步曲线上和很久以前比平均没有意义）：
-
-    1. **今天最好一局**（hero）：大字用时 + BV / 3BV/s / stnb / 完成方式 / 钟点，
-       右侧级别 PB 徽章（新 PB 或 PB 日期）。卡内级别 PB 只算 ≥门槛 BV 的局，
-       与 PB 页的全PB 口径不同（脚注写明）——小盘刷出来的 PB 会把好局衬坏。
-    2. **三指标状态表**：time / 3BV/s / stnb × 今天最好 / 今天平均 / 窗口最好 /
-       窗口平均，整表 ≥门槛 BV；表头上方给盘运（今盘均 BV 比窗口 ±%），
-       bvs / stnb 的平均对照带着盘面组合读。摘要行报刷新了哪几个指标的全期 PB
-       + 中位局比窗口快慢 + BV 纪录数。
-    3. **BV × 用时散点** + 窗口同 BV 中位参考线：线上方慢、线下方快；
-       另画 PB 折线（只含今天之前的局，新纪录点落在线下方）；
-       新 BV 纪录画空心环（全期口径）。
-    4. **名单**：最快 5 局（≥门槛 BV）+ 今日 bvs / stnb 最佳局。**不列慢局** ——
-       盘面难度不是 BV 唯一决定的，数据差的局常常是数据反映不了的问题。
-    5. **节奏**：按局数切 4 段，比中位局相对窗口。
-
-    退化：≥15 局全块；8~14 局散点 + 逐局列表；1~7 局 hero + 逐局列表；
-    窗口不足 10 局不出状态表 / 摘要差 / 参考线（只画今天）。
-    all_games = 全量历史；按日期截断到 ≤ day，往日的卡不偷看未来。
-    不传 all_games 就只画今天。
-
-    items = [(级别键, 级别名, 该天聚合行)]；games_by_level = {级别键: [该天每局]}。
-    """
-    items = [(k, cn, r) for k, cn, r in items if r]
+    """单级和多级共用成绩单，右上角展示当日选中的一张表情。"""
+    items = [item for item in items if item[2]]
     if not items:
         return None
     day = day or items[0][2]["date"]
-    W = D_W
-    sh = _Sheet(W, with_mascot=with_mascot)
-    all_day = [g for k, _cn, _r in items
-               for g in (games_by_level.get(k) or [])]
-    if not all_day:
+    cards = _scorecards(items, games_by_level, day, all_games)
+    if not cards:
         return None
-    t_from = min(g["t0"] for g in all_day if g.get("t0"))
-    t_till = max((g.get("t1") or (g["t0"] + g["time"])) for g in all_day
-                 if g.get("t0"))
-    fl = sum(1 for g in all_day if g.get("style") == "fl")
-    nf = sum(1 for g in all_day if g.get("style") == "nf")
-
-    y = 30
-    sh.text(PAD, y, day + _today_tag(day), 26, C_INK, bold=True)
-    sh.text(W - PAD, y + 5, "共 %d 局" % len(all_day), 18, C_INK, True,
-            anchor="rt")
-    sh.text(PAD, y + 40, _meta_text(t_from, t_till, fl, nf), 13, C_DIM)
-    y += 40 + 34
-    sh.line(PAD, y, W - PAD, y, C_LINE)
-    y += 20
-
-    for j, (lv, cn, _r) in enumerate(items):
-        gs = games_by_level.get(lv) or []
-        if not gs:
-            continue
-        hist = ([g for g in all_games if g.get("level") == lv
-                 and core.day_text(g.get("t0") or 0) <= day]
-                if all_games is not None else gs)
-        hist_ex = [g for g in hist
-                   if core.day_text(g.get("t0") or 0) < day]
-        n = len(gs)
-        accent = LEVEL_ACCENT.get(lv, (C_INK, CARD_BG))[0]
-        gate = core.BV_MIN_DEFAULT[lv]
-        win = _play_window(hist_ex)
-        has_hist = len(win) >= 10
-        med = _med_curve(win) if has_hist else {}
-        pb_ex = _pb_curve(hist_ex)
-        recs = _record_bvs(gs, pb_ex, hist)
-        rated = [g for g in gs if int(g.get("bv") or 0) >= gate]
-        rated_win = [g for g in win if int(g.get("bv") or 0) >= gate]
-        rated_ex = [g for g in hist_ex if int(g.get("bv") or 0) >= gate]
-        typ_today, typ_win = _typical(gs, med), _typical(win, med)
-
-        w = _chip(sh, PAD, y, cn, accent, size=13, padh=10, h=24)
-        info = "%d 局 · %s" % (n, _meta_text(
-            min(g["t0"] for g in gs),
-            max((g.get("t1") or (g["t0"] + g["time"])) for g in gs),
-            sum(1 for g in gs if g.get("style") == "fl"),
-            sum(1 for g in gs if g.get("style") == "nf"), brief=True))
-        sh.text(PAD + w + 10, y + 5, info, 11.5, C_DIM)
-        y += 30
-
-        # ---- 摘要行：只写事实，不写形容词
-        bits = []
-        pb_names = []
-        for key in ("time", "bvs", "stnb"):
-            prev, cur = _best(rated_ex, key), _best(rated, key)
-            if prev is not None and cur is not None and (
-                    cur < prev - 1e-9 if key == "time"
-                    else cur > prev + 1e-9):
-                pb_names.append(key)
-        if pb_names:
-            bits.append("刷新全期 PB：" + " / ".join(pb_names))
-        if has_hist and typ_today is not None and typ_win is not None:
-            d = (1 + typ_today) / (1 + typ_win) - 1.0
-            bits.append("中位局比近 %d 扫雷日%s %.0f%%"
-                        % (WINDOW_DAYS, "快" if d < 0 else "慢", abs(d) * 100))
-        if recs:
-            bits.append("刷新 %d 个 BV 纪录" % len(recs))
-        if bits:
-            sh.text(PAD, y, " · ".join(bits), 12, C_DIM)
-            y += 22
-
-        # ---- 英雄位：今天最好的一局 + 级别 PB（≥门槛口径）
-        best = min(gs, key=lambda g: g["time"])
-        sh.text(PAD, y, "今天最好一局", 10.5, C_DIM)
-        rated_ex = [g for g in hist_ex if int(g.get("bv") or 0) >= gate]
-        prev_pb = min(rated_ex, key=lambda g: g["time"]) if rated_ex else None
-        if prev_pb and int(best["bv"]) >= gate \
-                and best["time"] < prev_pb["time"] - 1e-9:
-            lab = "新级别 PB · 原 %.3f" % prev_pb["time"]
-            cw = sh.text_w(lab, 11, True) + 20
-            _chip(sh, W - PAD - cw, y - 4, lab, accent, size=11, padh=10, h=20)
-        elif prev_pb and int(best["bv"]) >= gate:
-            sh.text(W - PAD, y, "级别 PB %.3f（%s）"
-                    % (prev_pb["time"],
-                       core.day_text(prev_pb.get("t0") or 0)[5:]),
-                    11, C_DIM, anchor="rt")
-        elif prev_pb:
-            sh.text(W - PAD, y, "级别 PB %.3f（≥%d BV）"
-                    % (prev_pb["time"], gate), 11, C_DIM, anchor="rt")
-        y += 18
-        big = "%.3f" % best["time"]
-        sh.text(PAD, y, big, 32, C_INK, True)
-        bw = sh.text_w(big, 32, True)
-        sh.text(PAD + bw + 4, y + 16, "s", 14, C_DIM)
-        cx = PAD + bw + 22
-        chips = "%d BV · %.2f /s · stnb %.1f · %s · %s" % (
-            int(best["bv"]), best["bv"] / best["time"], best.get("stnb") or 0,
-            core.STYLE_CN.get(best.get("style"), ""),
-            core.clock_text(best.get("t0") or 0)[:5])
-        sh.text(cx, y + 18, chips, 12, C_DIM)
-        if id(best) in recs:
-            cw = sh.text_w(chips, 12)
-            sh.text(cx + cw + 8, y + 18, "· BV 新纪录", 12, accent, True)
-        y += 46
-
-        # ---- 三指标状态表：今天 / 窗口 × 最好 / 平均。窗口太短整块不出
-        if has_hist and (rated or rated_win):
-            mb = _mean([float(g["bv"]) for g in gs])
-            nb = _mean([float(g["bv"]) for g in win])
-            if mb and nb:
-                sh.text(PAD, y, "今盘均 %.0f BV · 比窗口%+.0f%%"
-                        % (mb, (mb / nb - 1) * 100), 10.5, C_DIM)
-                y += 18
-            cw4 = (W - PAD * 2 - 90) / 4.0
-            base = PAD + 90
-            accent_bg = LEVEL_ACCENT.get(lv, (C_INK, CARD_BG))[1]
-            # 「今天」整组一条浅色标题带；近 7 日放进右侧浅底参考框，
-            # 两组之间留空隙，避免把右边的三列读成并列的历史数据。
-            sh.rect(base - 10, y - 4, 2 * cw4 + 10, 24, accent_bg, radius=12)
-            sh.text(base + cw4, y + 8, "今天", 11, accent, True, anchor="mm")
-            panel_x = base + 2 * cw4 + 12
-            panel_w = W - PAD - panel_x
-            sh.rect(panel_x, y - 6, panel_w, 3 * 25 + 46, C_PANEL, radius=10)
-            sh.text(panel_x + panel_w / 2.0, y + 8,
-                    "近 %d 扫雷日" % WINDOW_DAYS, 11, C_DIM, anchor="mm")
-            sh.text(panel_x + panel_w - 10, y + 8, "参考", 9.5, C_DIM,
-                    anchor="rm")
+    main = max(cards, key=lambda c: c.award.rank(c.level, len(c.rated), len(c.games)))
+    result = main.award
+    now = now or datetime.now()
+    prefix = "今日" if day == now.strftime("%Y-%m-%d") else "当日"
+    date = datetime.strptime(day, "%Y-%m-%d")
+    weekday = "一二三四五六日"[date.weekday()]
+    sh = _Sheet(D_W, with_mascot=False)
+    right = sh.W - PAD
+    sh.text(PAD, 24, prefix + "总结", 29, DETAIL_INK, True)
+    sh.text(PAD, 67, date.strftime("%Y.%m.%d") + "   /   星期" + weekday, 13, DETAIL_DIM)
+    sh.line(PAD, 113, right, 113, DETAIL_LINE)
+    y = 133
+    compact = len(cards) > 1
+    for i, card in enumerate(cards):
+        if i:
+            sh.line(PAD, y + 8, right, y + 8, DETAIL_LINE)
             y += 26
-            for i, h in enumerate(("最好", "平均", "最好", "平均")):
-                sh.text(base + cw4 * (i + 1), y, h, 10.5, C_DIM, anchor="rt")
-            y += 18
-            for key, name, prec, unit in (("time", "time", 3, " s"),
-                                          ("bvs", "3BV/s", 2, ""),
-                                          ("stnb", "stnb", 2, "")):
-                vals = (_best(rated, key),
-                        _mean([_metric(g, key) for g in rated]),
-                        _best(rated_win, key),
-                        _mean([_metric(g, key) for g in rated_win]))
-                sh.text(PAD, y, name, 13, C_INK)
-                for i, v in enumerate(vals):
-                    sh.text(base + cw4 * (i + 1), y,
-                            "—" if v is None else "%.*f%s" % (prec, v, unit),
-                            15 if i == 0 else 12.5,
-                            C_INK if i == 0 else C_DIM, i == 0, anchor="rt")
-                y += 25
-            y += 8
-
-        # ---- 散点：参考线 = 窗口同 BV 中位，空心环 = 全期 BV 纪录
-        if n >= 8:
-            sh.text(PAD, y, "BV × 用时", 10.5, C_DIM)
-            legend = "● 今天"
-            if med:
-                legend += "　┄ 近 %d 扫雷日中位" % WINDOW_DAYS
-            if pb_ex:
-                legend += "　━ PB 线"
-            if recs:
-                legend += "　○ 新纪录"
-            sh.text(PAD + 70, y, legend, 9.5, C_DIM)
-            y += 22
-            hh = 108 if n >= 15 else 100
-            if _scatter(sh, PAD + 42, y, W - PAD * 2 - 42, hh, gs, med,
-                        accent, recs, pb_ex):
-                y += hh + 22
-            else:
-                y -= 22
-
-        # ---- 名单：≥15 局最快 5 局 + 指标最佳，否则逐局（局少时列表最详细）
-        cw2 = (W - PAD * 2 - 20) / 2.0
-        if n >= 15:
-            fast_pool = rated if len(rated) >= 3 else gs
-            sh.text(PAD, y, "最快 5 局" + (
-                "（≥%d BV）" % gate if fast_pool is rated else ""),
-                10.5, C_DIM)
-            sh.text(PAD + cw2 + 20, y, "今日指标最佳", 10.5, C_DIM)
-            y += 18
-            n1 = _rows_fast(sh, PAD, y, cw2, fast_pool, accent, recs, 5)
-            h1 = _highlights(sh, PAD + cw2 + 20, y, rated or gs, accent)
-            y += max(n1 * 21, h1) + 12
-        else:
-            sh.text(PAD, y, "这一天的每一局" + (
-                "（±% = 相对窗口快慢）" if med else ""), 10.5, C_DIM)
-            y += 18
-            y += _rows_all(sh, PAD, y, W - PAD * 2, gs, accent, med) * 21 + 10
-
-        # ---- 节奏
-        if n >= 15:
-            sh.text(PAD, y, "节奏", 10.5, C_DIM)
-            sh.text(W - PAD, y, "比平时 = 用时 ÷ 窗口同 BV 中位",
-                    9.5, C_DIM, anchor="rt")
-            y += 18
-            nr = _segments(sh, PAD, y, W - PAD * 2, gs, accent, med)
-            y += max(nr, 1) * 21 + 10
-
-        if j < len(items) - 1:
-            sh.line(PAD, y, W - PAD, y, C_LINE)
-            y += 18
-
-    y += 2
-    sh.line(PAD, y, W - PAD, y, C_RULE)
-    y += 10
-    for line in ("窗口 = 今天之前最近 %d 个有完成局的日子（按级别各算）；"
-                 % WINDOW_DAYS,
-                 "表内最好 / 平均只算 ≥门槛 BV 的局；bvs / stnb 平均受盘面组合影响，看盘运行；",
-                 "参考线 / 比平时 = 窗口内同 BV 中位；PB 线 = 今天之前同 BV 全期最快；",
-                 "PB / BV 纪录 = 全期口径；级别 PB = ≥门槛 BV 中的全期最快（与 PB 页的全PB 口径不同）。"):
-        sh.text(PAD, y, line, 9.5, C_DIM)
-        y += 15
-    _footer(sh, y + 6, ver, now)
-    return sh.render(y + 36)
+        y = _detail_table(sh, y, card, prefix, compact)
+        y = _detail_chart(sh, y, card, compact)
+    sh.line(PAD, y + 10, right, y + 10, DETAIL_LINE)
+    sh.text(PAD, y + 26, "元神工具箱" + ("  v" + ver if ver else ""), 12, DETAIL_DIM, True)
+    sh.text(right, y + 27, "本地录像 · 收录成绩", 11, DETAIL_DIM, anchor="rt")
+    image = sh.render(y + 56)
+    if with_mascot:
+        sticker = _detail_sticker(result.sticker(day, main.level))
+        if sticker is not None:
+            image.paste(sticker, (_px(sh.MARGIN + right - 72), _px(sh.MARGIN + 30)), sticker)
+    return image
 
 
 # --------------------------------------------------------------- 剪贴板
+def clipboard_dib(img):
+    """生成 Windows CF_DIB 数据，跳过 BMP 文件的 14 字节文件头。"""
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, "BMP")
+    return buf.getvalue()[14:]
+
+
 def copy_image(img):
     """把 PIL 图放进剪贴板，用 CF_DIB（Windows 原生，无需 pywin32）。
 
@@ -978,9 +784,7 @@ def copy_image(img):
     """
     if img is None:
         return False
-    buf = io.BytesIO()
-    img.convert("RGB").save(buf, "BMP")
-    dib = buf.getvalue()[14:]          # 去掉 BITMAPFILEHEADER，其余就是 DIB
+    dib = clipboard_dib(img)
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     u32 = ctypes.WinDLL("user32", use_last_error=True)
     k32.GlobalAlloc.restype = wintypes.HGLOBAL

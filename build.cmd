@@ -76,9 +76,11 @@ echo 正在打包 %APP_EXE%.exe （v%APP_VER%）…第 %TRY% 次
   --version-file "%~dp0version_info.txt" ^
   --manifest "%~dp0app.manifest" ^
   --icon "%~dp0icon.ico" ^
+  --additional-hooks-dir "%~dp0build_hooks" ^
   --add-data "%~dp0icon.ico;." ^
   --add-data "%~dp0fonts;fonts" ^
   --add-data "%~dp0mascot.png;." ^
+  --add-data "%~dp0stickers;stickers" ^
   --add-data "%~dp0cacert.pem;." ^
   --hidden-import ms_toollib ^
   --collect-submodules ms_toollib ^
@@ -170,4 +172,10 @@ del /q "%ST%" >nul 2>&1
 if not exist "%~1" exit /b 1
 start /wait "" "%~1" --selftest
 if not exist "%ST%" exit /b 1
+for %%R in ("version=%APP_VER%" "frozen=True" "detail_assets=ok" "summary_dib=ok" "ms_toollib=ok" "evf_lite=ok") do (
+  findstr /x /l /c:"%%~R" "%ST%" >nul || exit /b 1
+)
+for %%R in (summary_png mascot levels_png detail_png) do (
+  findstr /x /r /c:"%%R=[1-9][0-9]*x[1-9][0-9]*" "%ST%" >nul || exit /b 1
+)
 exit /b 0
