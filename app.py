@@ -7729,10 +7729,8 @@ class App(tk.Tk):
         if not rows or not self._lsf_anchors_eff():
             return {}
         window = [g for g in rows if g.get("path")]
-        # 一键导入（解压出来的 mtime 全在同一秒）时顺序没有意义，
-        # 涨分只能算出一个假的先后，宁可不显示
-        if len(window) > 5 and len({g.get("mtime") or 0 for g in window}) < 3:
-            return {}
+        if len(window) > 5 and len({self._row_when(g) for g in window}) < 3:
+            return {}                   # 实际录制顺序也无法区分
         key = (id(self.games), len(self.games), len(window),
                id(self._lsf_anchors_eff()))
         if self._gain_cache and self._gain_cache[0] == key:
@@ -7782,9 +7780,11 @@ class App(tk.Tk):
         cand = {}
         key_set = set(keys.values())
         for g in self.games:
-            k = (self._pb_cat(g), g.get("level"), g.get("bv"))
-            if k in key_set:
-                cand.setdefault(k, []).append(g)
+            categories = ("all", "nf") if g.get("style") == "nf" else ("all",)
+            for cat in categories:
+                k = (cat, g.get("level"), g.get("bv"))
+                if k in key_set:
+                    cand.setdefault(k, []).append(g)
 
         out = {}
         for g in rows:

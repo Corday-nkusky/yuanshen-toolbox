@@ -798,7 +798,6 @@ def scan(roots, progress=None, deep=True, max_dirs=MAX_SCAN_DIRS, dedupe=True):
                         # 录像的 mode 全是 0，而重解析 2 万条要十几秒 —— 打开工具箱
                         # 卡在那儿等十几秒，比放行一条不存在的无猜局更糟。缺字段就按
                         # 标准放行；新录像解析时自然带上 mode，从下一版起逐条补齐。
-                        # 元扫雷的 mode 来自文件名，任何时候都准，不受这条影响。
                         mode = vid.get("mode")
                         if lvl is None or (mode is not None
                                            and int(mode) != STD_MODE):
@@ -817,17 +816,32 @@ def scan(roots, progress=None, deep=True, max_dirs=MAX_SCAN_DIRS, dedupe=True):
 
                 if deep and vid is None:
                     info["rce_failed"] += 1
+                rec["tampered"] = False
                 if vid is not None:
                     rec["timems"] = vid.get("timems")
                     if not vid["completed"]:
                         info["fail_skipped"] += 1
                         continue
-                    if src == "arb":
-                        # 文件名里的时间/BV 只是「当时的」记录，一律用录像内容覆盖
-                        rec["level"] = vid["level"] or rec["level"]
-                        rec["time"] = vid["time"] or rec["time"]
-                        rec["bv"] = vid["bv"] or rec["bv"]
-                        rec["player"] = vid.get("ident") or rec["player"]
+                    if src == "ms":
+                        if vid["bv"] != rec["bv"] or abs(vid["time"] - rec["time"]) > 0.0015:
+                            rec["tampered"] = True
+                            info["tampered"].append(fn)
+                        if vid["level"] != rec["level"]:
+                            info["level_conflict"].append(fn)
+                        mode = vid.get("mode")
+                        if mode is not None and mode >= 0:
+                            rec["mode"] = rec["flag2"] = str(mode)
+                            is_ng = mode == NG_MODE
+                            if mode not in (STD_MODE, NG_MODE):
+                                info["non_std"] += 1
+                                continue
+                        if vid["level"] not in LEVELS:
+                            info["non_std"] += 1
+                            continue
+                    rec["level"] = vid["level"]
+                    rec["time"] = vid["time"]
+                    rec["bv"] = vid["bv"]
+                    rec["player"] = vid.get("ident") or rec["player"]
 
                 if rec["level"] not in LEVELS or rec["time"] <= 0 or rec["bv"] <= 0:
                     info["unparsed"].append(fn)
@@ -861,7 +875,6 @@ def scan(roots, progress=None, deep=True, max_dirs=MAX_SCAN_DIRS, dedupe=True):
                 rec["rce"] = None
                 rec["nf"] = None
                 rec["style"] = None
-                rec["tampered"] = False
                 rec["op"] = rec["isl"] = rec["ce"] = rec["cl"] = None
                 rec["path16"] = None
                 if vid is not None:
@@ -878,14 +891,6 @@ def scan(roots, progress=None, deep=True, max_dirs=MAX_SCAN_DIRS, dedupe=True):
                     rec["ce"] = vid.get("ce")
                     rec["cl"] = vid.get("cl")
                     rec["path16"] = vid.get("path16")
-                    if src == "ms":
-                        # 文件名与录像内不一致 → 可能被改名改数据。
-                        # 阿比特的文件名是另一个程序生成的、小数位不统一，不做这个比对。
-                        if vid["bv"] != rec["bv"] or abs(vid["time"] - rec["time"]) > 0.0015:
-                            rec["tampered"] = True
-                            info["tampered"].append(fn)
-                        if vid["level"] and vid["level"] != rec["level"]:
-                            info["level_conflict"].append(fn)
 
                 info["by_src"][src] += 1
                 if is_ng:
@@ -1584,14 +1589,28 @@ def lsf_gains(games, anchors, rows, bv_min=None):
     target = [g for g in (rows or ()) if g.get("path")]
     if not target or not anchors:
         return {}
-    cut = min((g.get("mtime") or 0) for g in target)
-    keep, seq = _lsf_heaps([g for g in (games or ())
-                            if (g.get("mtime") or 0) < cut], bv_min)
+
+    def order(g):
+        return (g.get("t0") or g.get("mtime") or 0, g.get("path") or "")
+
+    targets = {g["path"] for g in target}
+    first, last = min(map(order, target)), max(map(order, target))
+    keep, seq = {}, 0
+    window = []
+    for g in games or ():
+        when = order(g)
+        if when < first:
+            seq = _lsf_push(keep, seq, g, bv_min)
+        elif when <= last:
+            window.append(g)
     out = {}
-    for g in sorted(target, key=lambda x: ((x.get("mtime") or 0), x.get("path") or "")):
-        before = _lsf_total(keep, anchors)
+    score = _lsf_total(keep, anchors)
+    for g in sorted(window, key=order):
         seq = _lsf_push(keep, seq, g, bv_min)
-        out[g["path"]] = _lsf_total(keep, anchors) - before
+        updated = _lsf_total(keep, anchors)
+        if g.get("path") in targets:
+            out[g["path"]] = updated - score
+        score = updated
     return out
 
 
