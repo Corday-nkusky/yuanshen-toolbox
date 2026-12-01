@@ -69,13 +69,19 @@ def main():
         "首次扫描没出结果"
 
     sent = []
-    win._start_upload = lambda paths, **k: sent.append(list(paths))
+    def succeed(paths, **kwargs):
+        sent.append(list(paths))
+        for idx, path in enumerate(paths, 1):
+            win._up_silent = True
+            win._on_upload_result(path, {"ok": True, "state": "c"}, idx, len(paths))
+        win._up_silent = False
+
+    win._start_upload = succeed
     # 判定与门槛不是这份测试的主题（test_autoup 已覆盖），这里只关心「有没有第二拍」。
     # 真 ready 留一份：最后那条「三项还是要求成绩就绪」得用它。
     real_ready = autoup.ready
     A.autoup.ready = lambda *a, **k: True
     A.autoup.blocked = lambda *a, **k: ""
-    A.autoup.uploaded_before = lambda *a, **k: False
     A.autoup.judge = lambda games, scopes, new_paths, site_pb=None, site_top=None: [
         {"path": g["path"], "game": g, "why": ["测试"]}
         for g in games if g["path"] in set(new_paths)]

@@ -270,10 +270,13 @@ try:
     with os.fdopen(fd, "wb") as fh:
         fh.write(b"x" * 7300)
     rec = game("i", 34, 5203, path=tmp, size=7300)
-    key = openms.game_key(rec)
-    check("站点去重键能被识别", key is not None)
-    check("传过的局不重复传", autoup.uploaded_before(rec, {key}) is True)
-    check("没传过的局不拦", autoup.uploaded_before(rec, set()) is False)
+    v = {"id": 1, "timems": 5203, "bv": 34, "file_size": 7300}
+    check("只匹配元数据时仍可上传", openms.UploadIndex([v], {}, True).lookup(rec)
+          == (None, None, True))
+    v["original_hash"] = openms.file_hash(tmp)
+    check("已确认同一文件的录像不会重复传", openms.UploadIndex([v], {}, True).lookup(rec)[0] == v)
+    check("没传过的局不拦", openms.UploadIndex([], {}, True).lookup(rec)
+          == (None, None, False))
 finally:
     os.remove(tmp)
 

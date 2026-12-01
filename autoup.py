@@ -134,15 +134,6 @@ def _ms(game):
     return int(ms)
 
 
-def uploaded_before(game, keys):
-    """和站点同一套去重键（timems + bv + file_size）。"""
-    try:
-        k = openms.game_key(game)
-    except OSError:
-        return False
-    return bool(k) and k in (keys or ())
-
-
 def blocked(game, idents=None):
     """本地就能判定的「传了也白传」。返回原因，None 表示可以传。
 
@@ -389,16 +380,15 @@ def _top_text(prefix, lv_cn, metric, game, ms, rank, edge=None):
 # 强无猜（mode=6）在站点只有 strict_ng / strict_ng_nf 两个大榜，每榜六格
 # （初/中/高各自的最快 time + 最高 3BV/s）+ 总和，没有逐 BV 的 PB 榜。
 # 所以「全PB」落不了地，改成「进榜才传」：新局能刷新自己某一格的最好成绩
-# （或填上空格）才传。规则与标准大榜同口径（前端 SpeedRanking 的 saolei 条）：
-# 初级 time 需 3BV≥2、初级 3BV/s 需 ≥4，中级 ≥30，高级 ≥100。
+# （或填上空格）才传。站点 strict_ng 的 MINIMUM_BV 只限制初级（≥2）。
 NG_ALL = "all"
 NG_TOP = "top"
 NG_BOARDS = ("strict_ng", "strict_ng_nf")
 # (级别, 指标) -> (榜内字段, 最低 3BV)
 NG_SLOTS = {
-    ("b", "time"): ("bt", 2), ("b", "bvs"): ("bb", 4),
-    ("i", "time"): ("it", 30), ("i", "bvs"): ("ib", 30),
-    ("e", "time"): ("et", 100), ("e", "bvs"): ("eb", 100),
+    ("b", "time"): ("bt", 2), ("b", "bvs"): ("bb", 2),
+    ("i", "time"): ("it", 0), ("i", "bvs"): ("ib", 0),
+    ("e", "time"): ("et", 0), ("e", "bvs"): ("eb", 0),
 }
 
 
@@ -481,9 +471,10 @@ class Tracker:
     元扫雷写完一局的瞬间，ms-toollib 可能读到半截文件；这条规则挡的就是它。
     """
 
-    def __init__(self, watermark=0, settle_s=1.5):
+    def __init__(self, watermark=0, settle_s=1.5, pending=()):
         self.watermark = max(0, int(watermark or 0))
         self.settle = max(0.0, float(settle_s))
+        self._resume = set(pending)
         self._known = None          # None = 还没建立基线
         self._seen = {}             # path -> (size, mtime_ns, 首次看到的时间)
 
@@ -507,11 +498,12 @@ class Tracker:
             if not p:
                 continue
             mt = int(g.get("mtime_ns") or 0)
-            if self.watermark and mt > self.watermark:
+            if p in self._resume or (self.watermark and mt > self.watermark):
                 self._seen[p] = (int(g.get("size") or 0), mt,
                                  now - self.settle - 1.0)
             else:
                 self._known.add(p)
+        self._resume.clear()
         return self
 
     def observe(self, games, now=None):
@@ -571,6 +563,12 @@ class Tracker:
         for g in games or ():
             mt = max(mt, int(g.get("mtime_ns") or 0))
         return mt
+
+    def checkpoint(self, games):
+        if not self.primed:
+            return self.watermark, tuple(sorted(self._resume))
+        self.watermark = max(1, self.newest(games))
+        return self.watermark, tuple(sorted(self._seen))
 
     def pending(self):
         """还在等稳定的路径（诊断显示用）。"""

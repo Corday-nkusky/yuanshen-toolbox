@@ -18,6 +18,7 @@ import subprocess
 from datetime import date, datetime, timedelta
 import sys
 import threading
+import tempfile
 import time
 import tkinter as tk
 import tkinter.font as tkfont
@@ -246,16 +247,28 @@ def load_config():
 
 
 def save_config(**kw):
+    import json
+    data = load_config()
+    data.update(kw)
+    path = paths.config_path()
+    tmp = None
     try:
-        import json
-        data = load_config()
-        data.update(kw)
-        p = paths.config_path()
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w", encoding="utf-8") as fh:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
+                                         dir=os.path.dirname(path), prefix=".config-") as fh:
+            tmp = fh.name
             json.dump(data, fh, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+        os.replace(tmp, path)
+        return True
+    except OSError as exc:
+        diag.log.warning("配置保存失败：%s", exc)
+        return False
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
 
 def lsf_anchor_path():
@@ -3688,20 +3701,23 @@ class App(tk.Tk):
             self._rank_n = max(0, int(_cfg.get("rank_n", 50)))
         except (TypeError, ValueError):
             self._rank_n = 50
-        self._auto_tracker = autoup.Tracker(self._auto_watermark)
+        self._auto_pending = tuple(_cfg.get("auto_pending") or ())
+        self._auto_tracker = autoup.Tracker(self._auto_watermark, pending=self._auto_pending)
         # 强无猜上传：小众选项，收在设置里。它复用自动上传的总开关与队列，
         # 只是候选池换成 ng_games，不碰标准模式的任何统计。
         # ng_scope: "" 关 / "top" 进榜才传 / "all" 全部上传（老配置 ng_all 迁过来）。
         self._ng_scope = str(_cfg.get("ng_scope")
                              or ("all" if _cfg.get("ng_all") else ""))
         self._ng_watermark = int(_cfg.get("ng_watermark") or 0)
-        self._ng_tracker = autoup.Tracker(self._ng_watermark)
+        self._ng_pending = tuple(_cfg.get("ng_pending") or ())
+        self._ng_tracker = autoup.Tracker(self._ng_watermark, pending=self._ng_pending)
         self.ng_scope_var = tk.StringVar(value=self._ng_scope)
         self._auto_stop = ""       # 需要用户动手才能恢复（额度 / 登录 / 封禁）
         self._auto_backoff = 0.0   # 网络类临时失败：到这个时间点再试
         self._auto_session = 0     # 本次会话自动传成功几条
         self._auto_why = {}        # path -> [理由]，上传回调用
         self._auto_brief = {}      # path -> [短写]，同上
+        self._auto_job = None
         self._auto_retry = {}      # path -> 已重试次数（网络类临时失败）
         self._up_silent = False    # 这一批是不是自动上传发的（决定要不要弹窗）
 
@@ -5679,12 +5695,13 @@ class App(tk.Tk):
             # 换一个 tracker，以当前水位重建基线：历史成绩一律不补传，但
             # 「关机期间打的局」（mtime 高于水位）进候选池，等下一轮扫描确认。
             # games 还没扫出来时保持未初始化，让第一轮扫描自己 prime。
-            self._auto_tracker = autoup.Tracker(self._auto_watermark)
-            if self.games:
+            self._auto_tracker = autoup.Tracker(self._auto_watermark, pending=self._auto_pending)
+            if self._scan_sig is not None:
                 self._auto_tracker.prime(self.games)
-            self._ng_tracker = autoup.Tracker(self._ng_watermark)
-            if self.ng_games:
+            self._ng_tracker = autoup.Tracker(self._ng_watermark, pending=self._ng_pending)
+            if self._scan_sig is not None and self._ng_scope:
                 self._ng_tracker.prime(self.ng_games)
+            self._auto_save_watermark()
             diag.log.info("自动上传：开启（水位 %s，范围 %s）",
                           self._auto_watermark,
                           "、".join(autoup.SCOPE_CN.get(s, s)
@@ -5734,8 +5751,8 @@ class App(tk.Tk):
         """
         self._ng_scope = str(self.ng_scope_var.get() or "")
         save_config(ng_scope=self._ng_scope)
-        self._ng_tracker = autoup.Tracker(self._ng_watermark)
-        if self.ng_games:
+        self._ng_tracker = autoup.Tracker(self._ng_watermark, pending=self._ng_pending)
+        if self._scan_sig is not None and self._ng_scope:
             self._ng_tracker.prime(self.ng_games)
         diag.log.info("强无猜上传：%s",
                       {"": "关", "top": "进榜才传", "all": "全部上传"}
@@ -5765,7 +5782,7 @@ class App(tk.Tk):
                 return "正在读取你在网站上的录像记录…"
             if not self.oms_synced:
                 return "读取网站录像记录失败，稍后自动重试"
-        elif scopes and not autoup.ready(
+        if scopes and not autoup.ready(
                 scopes, self.site_pb, self.site_top,
                 pb_ok=(self.site_pb_uid is not None and not self.site_pb_err),
                 top_ok=(self.site_top_uid is not None
@@ -5906,14 +5923,16 @@ class App(tk.Tk):
             self._refresh_auto_view()
 
     def _auto_save_watermark(self):
-        mt = self._auto_tracker.newest(self.games)
-        if mt and mt != self._auto_watermark:
-            self._auto_watermark = mt
-            save_config(auto_watermark=mt)
-        ng_mt = self._ng_tracker.newest(self.ng_games)
-        if ng_mt and ng_mt != self._ng_watermark:
-            self._ng_watermark = ng_mt
-            save_config(ng_watermark=ng_mt)
+        # 进度和未完成的路径一并落盘。即使中途退出，下一次也能找回水位以下的候选。
+        standard = self._auto_tracker.checkpoint(self.games)
+        ng = self._ng_tracker.checkpoint(self.ng_games)
+        if (standard == (self._auto_watermark, self._auto_pending)
+                and ng == (self._ng_watermark, self._ng_pending)):
+            return
+        if save_config(auto_watermark=standard[0], auto_pending=standard[1],
+                       ng_watermark=ng[0], ng_pending=ng[1]):
+            self._auto_watermark, self._auto_pending = standard
+            self._ng_watermark, self._ng_pending = ng
 
     def check_auto_now(self):
         if not self._auto_on:
@@ -5972,7 +5991,7 @@ class App(tk.Tk):
         录像要等 settle 秒才算写稳。只靠扫描驱动的话，这一局得等到下一局落地
         （或者用户手动点「立即检查」）才会被判定 —— 期间界面上什么也不发生。
         """
-        if not self._auto_on or getattr(self, "_auto_job", None) is not None:
+        if not self._auto_on or self._auto_stop or self._auto_job is not None:
             return
         if self._up_running or self._scanning:
             return          # 这两种收尾时都会再叫一次 _auto_tick
@@ -6002,15 +6021,16 @@ class App(tk.Tk):
             return
         if self._auto_stop or time.monotonic() < self._auto_backoff:
             return
-        if not self.games and not (self._ng_scope and self.ng_games):
+        if self._scan_sig is None:
             return
         try:
-            ready = self._auto_tracker.observe(self.games) if self.games else []
+            ready = self._auto_tracker.observe(self.games)
             ng_ready = (self._ng_tracker.observe(self.ng_games)
                         if self._ng_scope else [])
         except Exception as exc:            # noqa: BLE001  判定坏掉不能拖垮主流程
             diag.log.warning("自动上传：识别新录像失败：%s", exc)
             return
+        self._auto_save_watermark()
         if not ready and not ng_ready:
             return
         why_not = self._auto_ready_reason()
@@ -6032,19 +6052,15 @@ class App(tk.Tk):
             # 强无猜单独判：全上传走全量路径，进榜才传对照网站两榜的 personal best。
             cands.extend(autoup.judge_ng(self.ng_games, set(ng_ready),
                                          self._ng_scope, self.site_ng))
-        keys = set()
-        for v in self.oms_videos or []:
-            k = openms.server_key(v)
-            if k:
-                keys.add(k)
+        uploads = openms.UploadIndex(self.oms_videos, journal.receipts(), self.oms_synced)
 
         todo, why, brief = [], {}, {}
         for c in cands:
             g = c["game"]
             reason = autoup.blocked(g, self.oms_idents or None)
             if not reason:
-                k = openms.game_key(g)
-                if autoup.uploaded_before(g, keys) or (k and journal.has(k)):
+                remote, receipt, _possible = uploads.lookup(g)
+                if remote or receipt:
                     reason = "网站上已经有这条了"
             if reason:
                 self._auto_record(g, c["why"], "没传：" + reason, ok=False,
@@ -6054,9 +6070,10 @@ class App(tk.Tk):
             why[c["path"]] = c["why"]
             brief[c["path"]] = c.get("brief")
 
-        # 判定完了才 commit：中途因为数据没就绪返回时，这局下次还能再判
-        self._auto_tracker.commit(ready)
-        self._ng_tracker.commit(ng_ready)
+        # 跳过的录像到此结束；入队的录像等实际上传结果再确认。
+        queued = set(todo)
+        self._auto_tracker.commit(set(ready) - queued)
+        self._ng_tracker.commit(set(ng_ready) - queued)
         self._auto_save_watermark()
         if not todo:
             self._refresh_auto_status()
@@ -6519,11 +6536,7 @@ class App(tk.Tk):
 
     def _rebuild_up_rows(self):
         self._up_dirty = False
-        have = {}
-        for v in self.oms_videos:
-            k = openms.server_key(v)
-            if k:
-                have[k] = v
+        uploads = openms.UploadIndex(self.oms_videos, journal.receipts(), self.oms_synced)
         idents = set(self.oms_idents or [])
         rows = []
         self._arb_rows = 0
@@ -6534,8 +6547,7 @@ class App(tk.Tk):
                 self._arb_rows += 1
                 if not self.upload_arb:      # 用户选择不传阿比特：列表里直接不出现
                     continue
-            k = openms.game_key(g)
-            v = have.get(k)
+            v, receipt, possible = uploads.lookup(g)
             item = {
                 "path": g["path"],
                 "file": g["file"],
@@ -6554,14 +6566,14 @@ class App(tk.Tk):
                 item["status"] = "网站已有"
                 item["site"] = openms.STATE_CN.get(v.get("state"),
                                                    v.get("state") or "—")
-            elif k and journal.has(k) and not self.oms_synced:
+            elif receipt:
                 # 网站列表这次没拿到（离线/未登录），但本地台账记着传过 —— 先别让人重传
                 item["uploaded"] = True
                 item["status"] = "已传过（本地记录）"
                 item["site"] = "—"
             else:
                 item["uploaded"] = False
-                item["status"] = "未上传"
+                item["status"] = "同成绩 · 待核验" if possible else "未上传"
                 item["site"] = "—"
                 ident = g.get("ident") or ""
                 if idents and ident and ident not in idents:
@@ -6862,8 +6874,11 @@ class App(tk.Tk):
         self._log("开始上传 %d 个录像…" % len(paths), "dim")
         self.set_status(("自动上传 %d 条新成绩…" if silent else "正在上传 %d 个录像…")
                         % len(paths), "dim")
-        keys = {g["path"]: openms.game_key(g) for g in self.games}
-        threading.Thread(target=self._upload_worker, args=(paths, keys),
+        selected = set(paths)
+        keys = {g["path"]: openms.game_key(g)
+                for pool in (self.games, self.ng_games) for g in pool if g["path"] in selected}
+        candidates = openms.UploadIndex(self.oms_videos, {}, True).candidates
+        threading.Thread(target=self._upload_worker, args=(paths, keys, candidates),
                          daemon=True).start()
 
     def _status_before_upload(self):
@@ -6880,7 +6895,7 @@ class App(tk.Tk):
             return None
         return (cur, self.lbl_status.cget("foreground"))
 
-    def _upload_worker(self, paths, keys=None):
+    def _upload_worker(self, paths, keys=None, candidates=None):
         """串行上传。
 
         失败分两类，处理方式不同：
@@ -6896,8 +6911,10 @@ class App(tk.Tk):
             if self._up_stop:
                 self._q.put(("up_end", {"stopped": True}))
                 return
+            metadata = keys.get(p)
+            matches = (candidates or {}).get(metadata)
             try:
-                res = self.oms.upload(p)
+                res = self.oms.upload(p, candidates=matches) if matches else self.oms.upload(p)
             except openms.OmsError as exc:
                 res = {"ok": False, "reason": str(exc), "fatal": None,
                        "transient": True}
@@ -6905,9 +6922,9 @@ class App(tk.Tk):
                 res = {"ok": False, "reason": "%s: %s" % (type(exc).__name__, exc)}
             if res.get("ok"):
                 net_streak = 0
-                k = keys.get(p)
-                if k:
-                    journal.mark(k, res.get("state"))     # 断点续传的依据
+                digest = res.get("original_hash") or openms.file_hash(p)
+                if digest and metadata:
+                    journal.mark(digest, res.get("state"), vid=res.get("vid"), metadata=metadata)
             elif res.get("transient"):
                 net_streak += 1
             else:
@@ -7020,23 +7037,24 @@ class App(tk.Tk):
                         self.oms_videos.append({
                             "id": res.get("vid"), "state": res.get("state"),
                             "timems": ms, "bv": g.get("bv"),
-                            "file_size": g.get("size"),
+                            "file_size": g.get("size"), "original_hash": res.get("original_hash"),
                         })
                 else:
                     self._auto_record(g, self._auto_why.get(path),
                                       "没传：%s" % (res.get("reason") or "失败"),
                                       ok=False,
                                       brief=self._auto_brief.get(path))
-                    # 断网、5xx 这种可能自己好起来的：放回候选池，20/40/60 秒后再试。
-                    # 判定错（格式、级别、审核码）不放回 —— 再试还是同样的结果。
+                    # 临时错误继续留在队列中，20/40/60 秒后重试。
                     if res.get("transient"):
                         n = self._auto_retry.get(path, 0) + 1
                         self._auto_retry[path] = n
                         if n <= 3:
-                            self._auto_tracker.requeue(path)
-                            self._ng_tracker.requeue(path)
                             self._auto_backoff = max(self._auto_backoff,
                                                      time.monotonic() + 20.0 * n)
+            retrying = res.get("transient") and self._auto_retry.get(path, 0) <= 3
+            if not res.get("fatal") and not retrying:
+                self._auto_tracker.commit([path])
+                self._ng_tracker.commit([path])
         self.pb_up.config(value=idx)
         self.lbl_up_prog.config(text="%d/%d" % (idx, total))
 
@@ -7047,6 +7065,7 @@ class App(tk.Tk):
         fatal = payload.get("fatal")
         if silent:
             # 自动上传：只写状态栏和日志。任何 messagebox 都会抢走元扫雷的焦点。
+            self._auto_save_watermark()
             self._auto_handle_fatal(fatal, payload.get("reason"))
             msg = "自动上传：成功 %d，已有 %d，失败 %d" % (
                 self._up_ok, self._up_dup, self._up_fail)
@@ -7177,8 +7196,8 @@ class App(tk.Tk):
         self._watch_rebuild()               # 停用/移除的目录立刻退出监控清单
         # 换了目录：重扫出来的局一律按「旧局」算，否则刚加进来的历史录像会被
         # 当成新成绩自动传上去。保持未初始化，让下一轮扫描自己建基线。
-        self._auto_tracker = autoup.Tracker(self._auto_watermark)
-        self._ng_tracker = autoup.Tracker(self._ng_watermark)
+        self._auto_tracker = autoup.Tracker(self._auto_watermark, pending=self._auto_pending)
+        self._ng_tracker = autoup.Tracker(self._ng_watermark, pending=self._ng_pending)
         if rescan:
             if not self.active_roots():
                 self.set_status("所有录像目录都已停用", "warn")

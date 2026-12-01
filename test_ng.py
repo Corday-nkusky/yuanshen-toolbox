@@ -117,13 +117,15 @@ check("进榜才传：更慢不传", top_paths([ng("/a", sec=1.2)], time_ng) == 
 # 初级 time 最低 3BV=2，bv=1 进不了 bt
 check("进榜才传：初级 time 低于 3BV 门槛不传",
       top_paths([ng("/a", bv=1, sec=0.5)]) == set())
-# 初级 bvs 最低 3BV=4：把个人 time 最佳压到极低（time 无从改善），
-# bv=3 即便 bvs 很高也进不了 bb —— 单独验证 bvs 门槛。
+# 单独验证初级 3BV/s 门槛：原 time 极快，只有 3BV/s 会破纪录。
 gate_ng = {"strict_ng": {"bt": 100, "bb": 5.0, "it": None, "ib": None,
                          "et": None, "eb": None},
            "strict_ng_nf": {"bt": 100, "bb": 5.0}}
-check("进榜才传：初级 bvs 低于 3BV 门槛不传",
-      top_paths([ng("/a", bv=3, sec=0.5)], gate_ng) == set())
+check("进榜才传：初级 3BV=3 可以刷新 bb",
+      top_paths([ng("/a", bv=3, sec=0.5)], gate_ng) == {"/a"})
+for lv, bv in (("i", 29), ("e", 99)):
+    check("进榜才传：%s 没有额外 3BV 下限" % lv,
+          top_paths([ng("/a", level=lv, bv=bv)], {}) == {"/a"})
 # 中级 it 还空着 → 填上即进榜
 check("进榜才传：空格首次进榜",
       top_paths([ng("/a", level="i", bv=60, sec=30.0)]) == {"/a"})

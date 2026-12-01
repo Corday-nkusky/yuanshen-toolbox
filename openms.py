@@ -40,6 +40,7 @@
 
 import base64
 import ctypes
+import hashlib
 import http.cookiejar
 import json
 import logging
@@ -52,6 +53,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from functools import lru_cache
 
 BASE = "https://openms.top"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -274,8 +276,8 @@ def make_ssl_context():
 def _json(raw):
     try:
         return json.loads(raw.decode("utf-8", "replace"))
-    except Exception:
-        return {}
+    except ValueError:
+        return None
 
 
 def _multipart(fields, files):
@@ -298,10 +300,7 @@ def _multipart(fields, files):
 
 
 def video_key(timems, bv, file_size):
-    """站点去重用的三元组：timems + bv + file_size（再逐字节比对）。
-
-    file_size 实测吻合：本地 7330 字节的录像，站点记录也是 7330。
-    """
+    """仅用于筛选可能相同的录像。确认同一文件需要其内容摘要。"""
     try:
         return (int(timems), int(bv), int(file_size))
     except (TypeError, ValueError):
@@ -326,6 +325,64 @@ def server_key(video):
 
 
 # ---------------------------------------------------------------- 客户端
+@lru_cache(maxsize=32768)
+def _file_hash(path, size, mtime_ns):
+    with open(path, "rb") as fh:
+        digest = hashlib.sha256()
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(block)
+        return digest.hexdigest()[:24]
+
+
+def file_hash(path):
+    try:
+        st = os.stat(path)
+        return _file_hash(path, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+
+
+class UploadIndex:
+    """元数据用于挑候选，内容摘要和当前账号仍可见的录像 ID 用于确认。"""
+
+    def __init__(self, videos, receipts, synced):
+        self.candidates = {}
+        self.confirmed = {}
+        self.local = {}
+        self.keys = set()
+        by_id = {}
+        for v in videos:
+            key = server_key(v)
+            if key:
+                self.candidates.setdefault(key, []).append(v)
+            if v.get("id"):
+                by_id[v["id"]] = v
+            if v.get("original_hash"):
+                self.confirmed[v["original_hash"]] = v
+                self.keys.add(key)
+        for digest, receipt in receipts.items():
+            if not isinstance(receipt, dict):
+                continue
+            metadata = receipt.get("metadata")
+            if not isinstance(metadata, (list, tuple)) or len(metadata) != 3:
+                continue
+            v = by_id.get(receipt.get("vid"))
+            if v is not None:
+                self.confirmed[digest] = v
+            elif not synced:
+                self.local[digest] = receipt
+            else:
+                continue
+            self.keys.add(video_key(*metadata))
+
+    def lookup(self, game):
+        key = game_key(game)
+        if key not in self.keys:
+            return None, None, key in self.candidates
+        digest = file_hash(game["path"])
+        return self.confirmed.get(digest), self.local.get(digest), key in self.candidates
+
+
 class Client:
     def __init__(self, base=BASE, timeout=30, store=None, proxy="auto"):
         """proxy 决定走不走系统代理（注册表 / 环境变量里那个）：
@@ -500,7 +557,7 @@ class Client:
 
     def _fetch_captcha(self):
         status, p = self.get_json("/userprofile/refresh_captcha/")
-        hk = p.get("hashkey")
+        hk = p.get("hashkey") if isinstance(p, dict) and status == 200 else None
         if not hk:
             _LOG.info("取验证码：HTTP %s，返回 %r", status, p)
             raise OmsError("网站暂时没能响应", status, p)
@@ -522,7 +579,7 @@ class Client:
         status, hdrs, raw = self.request(
             "/userprofile/login/", data=body, method="POST",
             ctype="application/x-www-form-urlencoded")
-        p = _json(raw)
+        p = _json(raw) or {}
         if p.get("type") == "success":
             self.user = p.get("user") or {}
             self.store.set_session(self.session_id(), days)
@@ -540,8 +597,10 @@ class Client:
         记录清空、还提示去登录。现在抛给调用方，让它报「连不上」而不是「没登录」。
         """
         status, p = self.get_json("/api/common/loginauto")
-        user = p.get("user") if isinstance(p, dict) else None
-        self.user = user or None
+        if (status != 200 or not isinstance(p, dict) or "user" not in p
+                or (p["user"] is not None and not isinstance(p["user"], dict))):
+            raise OmsError("读取登录状态失败（HTTP %s）" % status, status, p)
+        self.user = p["user"]
         return self.user
 
     def logout(self):
@@ -566,7 +625,7 @@ class Client:
         """
         status, p = self.get_json_retry(
             "/api/userprofile/videolist?user_id=%d" % int(user_id))
-        if isinstance(p, list):
+        if status == 200 and isinstance(p, list):
             return self.attach_static_details(p, progress=progress, cache=cache)
         raise OmsError("读取网站录像失败（HTTP %s）" % status, status, p)
 
@@ -638,7 +697,7 @@ class Client:
             status, p = self.get_json_retry(
                 "/api/video/staticdetailbatch?ids=%s"
                 % ",".join(str(i) for i in chunk))
-            if not isinstance(p, list):
+            if status != 200 or not isinstance(p, list):
                 raise OmsError("读取网站录像明细失败（HTTP %s）" % status, status, p)
             got = {}
             for row in p:
@@ -666,7 +725,7 @@ class Client:
             return rows
         det = self.static_details(ids, progress=progress, cache=cache)
         fields = ("timems", "bv", "file_size", "level", "software", "mode",
-                  "identifier", "end_time")
+                  "identifier", "end_time", "original_hash")
         for r in rows:
             d = det.get(r.get("id"))
             if not d:
@@ -679,7 +738,7 @@ class Client:
     def identifiers(self, user_id):
         status, p = self.get_json_retry(
             "/api/userprofile/identifier?user_id=%d" % int(user_id))
-        if isinstance(p, list):
+        if status == 200 and isinstance(p, list):
             return p
         raise OmsError("读取标识失败（HTTP %s）" % status, status, p)
 
@@ -692,7 +751,7 @@ class Client:
         """
         status, p = self.get_json_retry(
             "/api/speedranking/pb/player/%d" % int(user_id))
-        if isinstance(p, list):
+        if status == 200 and isinstance(p, list):
             return p
         raise OmsError("读取网站 PB 失败（HTTP %s）" % status, status, p)
 
@@ -703,7 +762,7 @@ class Client:
         ``(std|nf):(级别):(BV)``。全部小榜一次给全，接口公开、限流 5 次/秒。
         """
         status, p = self.get_json_retry("/api/speedranking/pb/counts")
-        if isinstance(p, dict):
+        if status == 200 and isinstance(p, dict):
             return p
         raise OmsError("读取小榜人数失败（HTTP %s）" % status, status, p)
 
@@ -717,7 +776,7 @@ class Client:
         """
         status, p = self.get_json_retry(
             "/api/speedranking/top/player/%d" % int(user_id))
-        if isinstance(p, dict):
+        if status == 200 and isinstance(p, dict):
             return p
         raise OmsError("读取网站 Top5 失败（HTTP %s）" % status, status, p)
 
@@ -730,7 +789,7 @@ class Client:
         """
         status, p = self.get_json_retry(
             "/api/speedranking/strict_ng/player/%d" % int(user_id))
-        if isinstance(p, dict):
+        if status == 200 and isinstance(p, dict):
             return p
         raise OmsError("读取强无猜榜失败（HTTP %s）" % status, status, p)
 
@@ -741,7 +800,7 @@ class Client:
         公开接口，不需要登录，限流 20 次/秒 —— 拉到一次就够算全部分数。
         """
         status, p = self.get_json_retry("/api/speedranking/top/anchors")
-        if isinstance(p, dict):
+        if status == 200 and isinstance(p, dict):
             return p
         raise OmsError("读取全站水平失败（HTTP %s）" % status, status, p)
 
@@ -757,11 +816,34 @@ class Client:
             status, p = self.get_json("/api/common/loginauto", timeout=20)
         except OmsError:
             return None
-        if status != 200 or not isinstance(p, dict):
+        if status != 200 or not isinstance(p, dict) or "user" not in p:
             return None
-        return p.get("user") is not None
+        return p["user"] is not None
 
-    def upload(self, path, retries=3):
+    def _confirmed_candidate(self, digest, candidates, size):
+        for row in candidates:
+            vid = row.get("id")
+            if not vid:
+                continue
+            known = row.get("original_hash")
+            if not known:
+                if time.monotonic() < getattr(self, "_download_backoff", 0):
+                    continue
+                try:
+                    status, _, raw = self.request("/api/video/download/%d" % vid)
+                except OmsError:
+                    break
+                if status == 429:        # 下载接口 5 次/分钟；上传接口独立判重
+                    self._download_backoff = time.monotonic() + 60
+                    break
+                if status != 200 or len(raw) != size:
+                    continue
+                known = hashlib.sha256(raw).hexdigest()[:24]
+            if known == digest:
+                return row
+        return None
+
+    def upload(self, path, retries=3, candidates=()):
         """上传单个录像，返回归一化结果字典。
 
         归一化字段：
@@ -781,6 +863,11 @@ class Client:
         except OSError as e:
             return {"ok": False, "reason": "读取失败：%s" % e, "fatal": None}
 
+        digest = hashlib.sha256(content).hexdigest()[:24]
+        existing = self._confirmed_candidate(digest, candidates, len(content))
+        if existing:
+            return {"ok": True, "collision": True, "state": existing.get("state"),
+                    "vid": existing["id"], "original_hash": digest, "fatal": None, "reason": ""}
         body, ctype = _multipart(None, {"file": (os.path.basename(path), content)})
         # 单条上传内部重试：断网/超时按 1s、2s、4s 退避；503/429 听 Retry-After。
         # 重试只针对「可能自己好起来」的错误，403/402 这类直接交给上层判定。
@@ -805,7 +892,7 @@ class Client:
                 continue
             break
 
-        p = _json(raw)
+        p = _json(raw) or {}
 
         # 5xx 里也可能藏着正经的 JSON 错误：录像解析崩了（`rust/panic`）以及解析
         # 子进程超时/退出码非零，服务端现在都返回 **500**。先认这个，否则「这条
@@ -819,13 +906,16 @@ class Client:
 
         if status == 403:
             # 403 现在是 banned_blocked 的专属信号（登录态失效走 500，见文件头）。
-            # 还是先问一句登录态：问不出结果就按老口径当 auth，别冒报「被封」。
+            # 当站点暂时无法确认登录态时保留本地会话，稍后重试。
+            if isinstance(p, dict) and p.get("category") == "not_login":
+                return {"ok": False, "reason": "登录已失效（403）", "fatal": "auth"}
             alive = self._login_state()
             if alive is False:
                 return {"ok": False, "reason": "登录已失效（403）", "fatal": "auth"}
             if alive is True:
                 return {"ok": False, "reason": "账号被封禁（403）", "fatal": "banned"}
-            return {"ok": False, "reason": "登录已失效（403）", "fatal": "auth"}
+            return {"ok": False, "reason": "网站拒绝上传（403），暂时无法确认登录态",
+                    "fatal": None, "transient": True}
         if status == 402:
             return {"ok": False, "reason": "录像额度已满（402）", "fatal": "quota"}
         if status == 429:
@@ -851,6 +941,7 @@ class Client:
         if p.get("type") == "success":
             data = p.get("data") or {}
             return {"ok": True, "state": data.get("state"), "vid": data.get("id"),
+                    "original_hash": digest,
                     "reason": "", "fatal": None, "payload": p}
 
         obj = p.get("object") or p.get("obj") or ""
@@ -858,7 +949,7 @@ class Client:
         reason = REASON_CN.get((obj, cat)) or ("%s/%s" % (obj, cat) if obj or cat else "未知错误")
         if (obj, cat) == ("file", "collision"):
             return {"ok": True, "state": None, "vid": None, "reason": reason,
-                    "fatal": None, "payload": p, "collision": True}
+                    "fatal": None, "payload": p, "collision": True, "original_hash": digest}
         # 账号级拒绝：这几条后面每一条都会同样失败，上层据此停整批
         fatal = {"realname_required": "realname",
                  "identity_access_required": "identity",
