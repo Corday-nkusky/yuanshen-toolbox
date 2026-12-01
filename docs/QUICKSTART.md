@@ -6,7 +6,7 @@
 
 **仓库**：<https://github.com/Corday-nkusky/yuanshen-toolbox>
 **直接下载**：<https://github.com/Corday-nkusky/yuanshen-toolbox/releases/latest>
-→ 取 `YuanshenToolbox.exe`（单文件，约 27 MB，文件名不带版本号，升级直接覆盖）。
+下载带版本号的 `.exe` 附件，改名为 `YuanshenToolbox.exe`（本版约 30 MiB）。升级时先退出工具箱，覆盖原程序并保留 `YuanshenToolbox-data`。
 免安装、不需要 Python，双击即用。
 
 ## 干什么用

@@ -11,10 +11,10 @@
 
 ## 下载
 
-到 [Releases](https://github.com/Corday-nkusky/yuanshen-toolbox/releases/latest) 下最新的
-`YuanshenToolbox.exe`（约 27 MB），双击即用，不需要安装、不需要 Python。
+到 [Releases](https://github.com/Corday-nkusky/yuanshen-toolbox/releases/latest) 下载本版附件
+`YuanshenToolbox-v0.42.0.exe`（约 30 MiB）。将它改名为 `YuanshenToolbox.exe`，双击即可运行。
 
-文件名固定、不带版本号 —— 升级直接覆盖同名文件，桌面快捷方式一次建立永久有效。
+升级时先退出工具箱，用新文件覆盖原目录的同名程序，保留 `YuanshenToolbox-data`，原来的桌面快捷方式可继续使用。
 当前版本看窗口标题，或右键 → 属性 → 详细信息。
 
 ## 第一次打开
